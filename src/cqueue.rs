@@ -402,7 +402,7 @@ impl Drop for Cqueue {
 
         // first cancel all the select coroutines if they are running
         for join in self.selectors.lock().unwrap().iter().flatten() {
-            if !join.is_done() {
+            if !join.is_finished() {
                 unsafe { join.coroutine().cancel() };
             }
         }

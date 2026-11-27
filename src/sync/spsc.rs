@@ -971,11 +971,11 @@ mod tests {
 
         // bounded wait: without cancellation support join() would block
         let start = Instant::now();
-        while !h.is_done() && start.elapsed() < Duration::from_secs(2) {
+        while !h.is_finished() && start.elapsed() < Duration::from_secs(2) {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(
-            h.is_done(),
+            h.is_finished(),
             "cancel did not wake a coroutine blocked in recv()"
         );
         drop(tx);
@@ -1000,10 +1000,10 @@ mod tests {
         running.store(false, Ordering::Release);
 
         let start = Instant::now();
-        while !h.is_done() && start.elapsed() < Duration::from_secs(2) {
+        while !h.is_finished() && start.elapsed() < Duration::from_secs(2) {
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(h.is_done(), "cancel before parking hung");
+        assert!(h.is_finished(), "cancel before parking hung");
         drop(tx);
         assert!(h.join().is_err());
     }
@@ -1025,10 +1025,10 @@ mod tests {
             drop(tx);
 
             let start = Instant::now();
-            while !h.is_done() && start.elapsed() < Duration::from_secs(2) {
+            while !h.is_finished() && start.elapsed() < Duration::from_secs(2) {
                 thread::sleep(Duration::from_millis(1));
             }
-            assert!(h.is_done(), "recv() did not observe the disconnect");
+            assert!(h.is_finished(), "recv() did not observe the disconnect");
             assert!(h.join().unwrap().is_err());
         }
     }

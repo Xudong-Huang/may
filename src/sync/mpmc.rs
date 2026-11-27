@@ -475,11 +475,11 @@ mod tests {
         unsafe { h.coroutine().cancel() };
 
         let start = Instant::now();
-        while !h.is_done() && start.elapsed() < Duration::from_secs(2) {
+        while !h.is_finished() && start.elapsed() < Duration::from_secs(2) {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(
-            h.is_done(),
+            h.is_finished(),
             "cancel did not wake a coroutine blocked in recv()"
         );
         assert!(h.join().is_err());

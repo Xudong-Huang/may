@@ -51,6 +51,31 @@ fn cancel_coroutine() {
 }
 
 #[test]
+fn join_handle_is_finished() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let done = Arc::new(AtomicBool::new(false));
+    let d = done.clone();
+    let j = go!(move || {
+        while !d.load(Ordering::SeqCst) {
+            yield_now();
+        }
+        42
+    });
+
+    // the coroutine cannot finish until `done` is set
+    assert!(!j.is_finished());
+    done.store(true, Ordering::SeqCst);
+
+    while !j.is_finished() {
+        yield_now();
+    }
+    // a finished handle can still be joined and yields the result
+    assert_eq!(j.join().unwrap(), 42);
+}
+
+#[test]
 #[cfg(feature = "io_cancel")]
 fn cancel_io_coroutine() {
     let j = go!(move || {

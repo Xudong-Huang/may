@@ -92,9 +92,23 @@ impl<T> JoinHandle<T> {
         &self.co
     }
 
-    /// return true if the coroutine is finished
-    pub fn is_done(&self) -> bool {
+    /// Returns `true` if the coroutine has finished running its main function.
+    ///
+    /// This is `true` when the coroutine has finished or has been terminated.
+    /// It returns `false` while the coroutine is still running.
+    ///
+    /// This may return `true` even if the handle has not been
+    /// [joined](JoinHandle::join); joining will not block in that case.
+    pub fn is_finished(&self) -> bool {
         !self.join.state.load(Ordering::Acquire)
+    }
+
+    /// return true if the coroutine is finished
+    ///
+    /// Equivalent to `is_finished`.
+    #[deprecated(since = "0.3.53", note = "use `is_finished` instead")]
+    pub fn is_done(&self) -> bool {
+        self.is_finished()
     }
 
     /// block until the coroutine is done

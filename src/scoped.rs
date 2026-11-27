@@ -296,7 +296,7 @@ impl<T> ScopedJoinHandle<'_, T> {
     /// Checks if the associated coroutine has finished.
     pub fn is_finished(&self) -> bool {
         match &*self.inner.lock() {
-            JoinState::Running(handle) => handle.is_done(),
+            JoinState::Running(handle) => handle.is_finished(),
             JoinState::Joined => true,
         }
     }
