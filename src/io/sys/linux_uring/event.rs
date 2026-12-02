@@ -336,7 +336,7 @@ pub(crate) fn co_io_result(io: &EventData, is_coroutine: bool) -> io::Result<usi
     } else {
         match ASSOCIATED_IO_RET.with(|io_ret| io_ret.take()) {
             None => io.result(),
-            Some(err) => Err(*err),
+            Some(err) => Err(err),
         }
     }
 }

@@ -253,6 +253,36 @@ fn co_io_pipe_read_uses_the_ring() {
     });
 }
 
+#[test]
+fn co_io_regular_file_read_and_write() {
+    if !ring_supported() {
+        return;
+    }
+
+    run_in_coroutine(|| {
+        use std::io::{Seek, SeekFrom};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("co_io_file.bin");
+        std::fs::write(&path, b"0123456789abcdef").unwrap();
+
+        // Regular files ignore O_NONBLOCK, so the read is submitted to the
+        // ring instead of running as a blocking syscall on the worker.
+        let mut file = std::fs::File::open(&path).unwrap();
+        file.seek(SeekFrom::Start(10)).unwrap();
+        let mut io = may::io::CoIo::new(file).unwrap();
+        let mut buf = [0u8; 6];
+        io.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"abcdef");
+
+        let out = dir.path().join("co_io_out.bin");
+        let mut io = may::io::CoIo::new(std::fs::File::create(&out).unwrap()).unwrap();
+        io.write_all(b"written through io_uring").unwrap();
+        drop(io);
+        assert_eq!(std::fs::read(&out).unwrap(), b"written through io_uring");
+    });
+}
+
 #[cfg(feature = "io_timeout")]
 #[test]
 fn sub_millisecond_read_timeout_fires() {

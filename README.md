@@ -97,6 +97,12 @@ The submission-queue size can be set before the scheduler starts:
 may::config().set_io_uring_ring_entries(2048);
 ```
 
+With the io_uring backend, `CoIo` can also wrap regular files. Regular files
+ignore `O_NONBLOCK`, so their reads and writes are always submitted as
+`IORING_OP_READ`/`IORING_OP_WRITE`; a coroutine waiting on storage yields its
+worker thread instead of blocking it. See [parallel file
+reads][uring_file_read] and [parallel file copy][uring_file_copy].
+
 ----------
 
 ## More examples
@@ -111,6 +117,8 @@ may::config().set_io_uring_ring_entries(2048);
 * [A simple HTTP][http_sever]
 * [A simple HTTPS][https_sever]
 * [WebSockets][websocket]
+* [Parallel file reads with io_uring][uring_file_read]
+* [Parallel file copy with io_uring][uring_file_copy]
 
 
 ----------
@@ -162,6 +170,8 @@ May is licensed under either of the following, at your option:
 [http_sever]:examples/http.rs
 [https_sever]:examples/https.rs
 [websocket]:examples/websocket.rs
+[uring_file_read]:examples/uring_file_read.rs
+[uring_file_copy]:examples/uring_file_copy.rs
 [cls]:docs/CLS_instead_of_TLS.md
 [go]:https://tour.golang.org/concurrency/1
 [tokio]:https://github.com/tokio-rs/tokio/blob/master/examples/echo.rs

@@ -39,12 +39,39 @@ fn set_nonblocking<T: AsRawFd>(fd: &T, nb: bool) -> io::Result<()> {
     }
 }
 
+/// Whether a direct `read`/`write` can be used as a fast path before
+/// submitting the operation to the ring.
+///
+/// Sockets, pipes, FIFOs and character devices honour `O_NONBLOCK`, so the
+/// direct syscall either completes or returns `EAGAIN`, which the adapters use
+/// as the signal to submit the operation. Regular files and block devices
+/// ignore `O_NONBLOCK`; a direct syscall on them would block the worker thread
+/// until the device responds, so their operations always go to io_uring.
+fn has_nonblocking_fast_path<T: AsRawFd + ?Sized>(fd: &T) -> bool {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` owns a valid open descriptor and `stat` is a valid output
+    // buffer for `fstat`.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
+        // Without type information, keep the historical fast-path behaviour.
+        return true;
+    }
+    let kind = stat.st_mode & libc::S_IFMT;
+    kind != libc::S_IFREG && kind != libc::S_IFBLK
+}
+
 /// Generic wrapper for any type that can be converted to raw `fd`
 /// this type can be used in coroutine context without blocking the thread
+///
+/// Regular files are supported: their reads and writes are always submitted
+/// as `IORING_OP_READ`/`IORING_OP_WRITE`, so waiting for the disk yields to
+/// other coroutines instead of blocking the worker thread.
 #[derive(Debug)]
 pub struct CoIo<T: AsRawFd> {
     io: io_impl::IoData,
     inner: T,
+    /// See [`has_nonblocking_fast_path`]. `false` for regular files and block
+    /// devices, whose operations must always be submitted to the ring.
+    fast_path: bool,
     #[cfg(feature = "io_timeout")]
     read_timeout: AtomicDuration,
     #[cfg(feature = "io_timeout")]
@@ -72,6 +99,7 @@ impl<T: AsRawFd + IntoRawFd> IntoRawFd for CoIo<T> {
 impl<T: AsRawFd> CoIo<T> {
     /// create `CoIo` instance from `T`
     pub fn new(io: T) -> Result<Self, Error<T>> {
+        let fast_path = has_nonblocking_fast_path(&io);
         let io_data = match io_impl::add_socket(&io) {
             Ok(o) => o,
             Err(e) => return Err(Error::new(e, io)),
@@ -85,6 +113,7 @@ impl<T: AsRawFd> CoIo<T> {
         Ok(CoIo {
             inner: io,
             io: io_data,
+            fast_path,
             #[cfg(feature = "io_timeout")]
             read_timeout: AtomicDuration::new(None),
             #[cfg(feature = "io_timeout")]
@@ -94,9 +123,11 @@ impl<T: AsRawFd> CoIo<T> {
 
     /// create from raw io object which is already registered
     pub(crate) fn from_raw(io: T, io_data: io_impl::IoData) -> Self {
+        let fast_path = has_nonblocking_fast_path(&io);
         CoIo {
             inner: io,
             io: io_data,
+            fast_path,
             #[cfg(feature = "io_timeout")]
             read_timeout: AtomicDuration::new(None),
             #[cfg(feature = "io_timeout")]
@@ -182,12 +213,16 @@ impl<T: AsRawFd + Read> Read for CoIo<T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.io.reset();
         // this is an earlier return try for nonblocking read
-        match self.inner.read(buf) {
-            Ok(n) => return Ok(n),
-            Err(e) => {
-                let raw_err = e.raw_os_error();
-                if raw_err != Some(libc::EAGAIN) && raw_err != Some(libc::EWOULDBLOCK) {
-                    return Err(e);
+        // regular files ignore O_NONBLOCK, so their reads go straight to the
+        // ring and never block the worker thread here
+        if self.fast_path {
+            match self.inner.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) => {
+                    let raw_err = e.raw_os_error();
+                    if raw_err != Some(libc::EAGAIN) && raw_err != Some(libc::EWOULDBLOCK) {
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -206,12 +241,17 @@ impl<T: AsRawFd + Read> Read for CoIo<T> {
 impl<T: AsRawFd + Write> Write for CoIo<T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.io.reset();
-        match self.inner.write(buf) {
-            Ok(n) => return Ok(n),
-            Err(e) => {
-                let raw_err = e.raw_os_error();
-                if raw_err != Some(libc::EAGAIN) && raw_err != Some(libc::EWOULDBLOCK) {
-                    return Err(e);
+        // this is an earlier return try for nonblocking write
+        // regular files ignore O_NONBLOCK, so their writes go straight to the
+        // ring and never block the worker thread here
+        if self.fast_path {
+            match self.inner.write(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) => {
+                    let raw_err = e.raw_os_error();
+                    if raw_err != Some(libc::EAGAIN) && raw_err != Some(libc::EWOULDBLOCK) {
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -228,5 +268,34 @@ impl<T: AsRawFd + Write> Write for CoIo<T> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regular_files_skip_the_nonblocking_fast_path() {
+        let file = tempfile::tempfile().unwrap();
+        assert!(!has_nonblocking_fast_path(&file));
+    }
+
+    #[test]
+    fn sockets_keep_the_nonblocking_fast_path() {
+        let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        assert!(has_nonblocking_fast_path(&socket));
+    }
+
+    #[test]
+    fn pipes_keep_the_nonblocking_fast_path() {
+        use std::os::unix::io::FromRawFd;
+
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        assert!(has_nonblocking_fast_path(&reader));
+        assert!(has_nonblocking_fast_path(&writer));
     }
 }
