@@ -45,6 +45,10 @@ each round immediately" policy was measured and rejected.
   the server backend varies.
 - Epoll server and io_uring server are separate release builds; the io_uring
   server is built with `--features io_uring` (the feature is opt-in).
+- This comparison is network-only. Regular-file `CoIo` access is exercised by
+  `examples/uring_file_read.rs` and `examples/uring_file_copy.rs`; regular
+  files and block devices skip the non-blocking fast path and always submit
+  their operations to the ring.
 
 ## Throughput (median of 3 runs, batched submission)
 

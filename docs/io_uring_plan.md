@@ -1,9 +1,10 @@
 # Linux `io_uring` backend — implementation plan
 
-Status: **M0–M9 implemented** — completion backend active; batch same-shard
-submission landed. Per-op and round-flag adaptive submit policies were measured
-and rejected (no tail-latency gain, less throughput); batched submission stays.
-`io_uring` is opt-in; epoll remains the release default.
+Status: **M0–M9 implemented and merged to `master`** — completion backend
+active; batch same-shard submission landed. Per-op and round-flag adaptive
+submit policies were measured and rejected (no tail-latency gain, less
+throughput); batched submission stays. `io_uring` is opt-in; epoll remains the
+release default.
 
 ## 1. Goal and scope
 
@@ -60,7 +61,7 @@ compile time, not a conditional inside the epoll selector.
 ```toml
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = { version = "0.7.16", optional = true }
-rcu_cell = { version = "1.2.5", optional = true }
+rcu_cell = { version = "=1.2.5", optional = true }
 
 [features]
 io_uring = ["dep:io-uring", "dep:rcu_cell"]
@@ -68,7 +69,8 @@ io_uring = ["dep:io-uring", "dep:rcu_cell"]
 
 `rcu_cell` provides the lock-free active-request slot (see section 4.2). It
 requires Rust 1.84 and 64-bit targets; both apply to the io_uring backend's
-supported Linux targets.
+supported Linux targets. The version is pinned exactly because `rcu_cell`
+1.3.x changed the `RcuWeak` API the backend uses.
 
 - Feature is additive and opt-in. `cargo build --features io_uring` compiles
   the ring layer; a default Linux build selects the epoll backend. The
@@ -280,6 +282,11 @@ Notes:
   syscall before creating the adapter) stay in place. This preserves current
   semantics and avoids a completion round-trip for already-ready data. The
   benchmark notes this so the comparison is interpreted correctly.
+- `CoIo` skips the fast path for regular files and block devices: they ignore
+  `O_NONBLOCK`, so a direct `read`/`write` would block the worker thread.
+  Their operations are always submitted to the ring. Sockets, pipes and
+  character devices keep the fast path. The `uring_file_read` and
+  `uring_file_copy` examples exercise the file path.
 
 ### 4.5 Timeouts (`io_timeout`)
 
@@ -419,8 +426,10 @@ point is M4.
   `#[cfg(unix)]` blocks still compile (no `epoll`-only assumptions).
 - Smoke tests: TCP echo, UDP echo, Unix stream/datagram, `CoIo` stdio/file,
   `SplitIo`, plain-thread I/O.
-- **Status:** implemented — the backend is active on the branch and the
-  epoll-only build still compiles via `--no-default-features`.
+- **Status:** implemented — the backend is active on `master` and the
+  epoll-only build still compiles via `--no-default-features`. The regular
+  file path is covered by `co_io_regular_file_read_and_write` in
+  `tests/io_uring.rs`.
 - **Review:** full diff and live test output; this is the first runnable point.
 
 ### M5 — timeouts
@@ -464,11 +473,13 @@ point is M4.
   fast-path caveat.
 - CI: `cargo check --features io_uring` in lints; a Linux test job that skips
   when io_uring is not permitted.
-- **Status:** README and `src/io/README.txt` updated. CI now keeps the general
-  matrix on the epoll feature set (hosted runners may block io_uring) and adds a
-  dedicated Linux `io_uring` job that runs `tests/io_uring.rs` and
-  `tests/io_uring_stress.rs`; those tests skip themselves when the runner
-  rejects `io_uring_setup`. Lints also cover the epoll-only feature set.
+- **Status:** README and `src/io/README.txt` updated, including the regular
+  file `CoIo` path and the `uring_file_read`/`uring_file_copy` examples. CI
+  now keeps the general matrix on the epoll feature set (hosted runners may
+  block io_uring) and adds a dedicated Linux `io_uring` job that runs
+  `tests/io_uring.rs` and `tests/io_uring_stress.rs`; those tests skip
+  themselves when the runner rejects `io_uring_setup`. Lints also cover the
+  epoll-only feature set.
 - **Review:** docs wording, CI expectations.
 
 ### M9 — benchmarks
@@ -506,7 +517,8 @@ point is M4.
   round-trip, broadcast/multicast setters (unchanged syscalls);
 - Unix domain: stream connect/accept, datagram `send_to/recv_from` including
   unnamed sender and pathname addresses;
-- `CoIo<File/Pipe>` read/write; stdio smoke if the environment allows;
+- `CoIo<File/Pipe>` read/write, including the regular-file read/write test;
+  stdio smoke if the environment allows;
 - plain-thread context: call `TcpStream::read` from a non-coroutine thread;
 - cancellation: the `tests/cancel_stress.rs` scenarios plus io-specific cancel;
 - timeout: short timeout behind a longer one on the same shard; zero timeout;

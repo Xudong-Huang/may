@@ -5,10 +5,12 @@
 //! as the Rust version of the popular Goroutine.
 //!
 //! ## Features
-//! * The stackful coroutine's implementation is based on [generator][generator];
+//! * The stackful coroutine's implementation is based on [generator];
 //! * Support schedule on a configurable number of threads for multi-core systems;
 //! * Support coroutine's version of a local storage ([CLS][cls]);
 //! * Support efficient asynchronous network I/O;
+//! * Support a completion-based `io_uring` I/O backend on Linux (opt-in),
+//!   including regular-file access through `CoIo`;
 //! * Support efficient timer management;
 //! * Support standard synchronization primitives, a semaphore, an MPMC channel, etc;
 //! * Support cancellation of coroutines;
@@ -19,6 +21,9 @@
 //! * All the coroutine's API can be safely called in multi-threaded context;
 //! * Both stable, beta, and nightly channels are supported;
 //! * Both x86_64 GNU/Linux, x86_64 Windows, x86_64 Mac OS are supported.
+//!
+//! [generator]: https://github.com/Xudong-Huang/generator-rs
+//! [cls]: https://github.com/Xudong-Huang/may/blob/master/docs/CLS_instead_of_TLS.md
 
 // #![deny(missing_docs)]
 

@@ -19,6 +19,11 @@ exclude = [
     "docs/**/*",
 ]
 
+[package.metadata.docs.rs]
+# Document the Linux io_uring backend as well; it is opt-in for builds but its
+# API (e.g. Config::set_io_uring_ring_entries) should appear on docs.rs.
+features = ["io_uring"]
+
 [badges]
 travis-ci = { repository = "Xudong-Huang/may" }
 appveyor = { repository = "Xudong-Huang/may", service = "github" }

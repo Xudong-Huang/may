@@ -1,3 +1,10 @@
+## Unreleased
+
+* add a completion-based Linux `io_uring` I/O backend behind the opt-in `io_uring` feature: TCP/UDP/Unix-domain sockets, `CoIo`, `SplitIo`, io timeouts, cancellation and `WaitIo`, with one ring per worker, batched same-shard submission and an eventfd wakeup poll (requires Linux 5.11+ and Rust 1.84+ with the feature enabled)
+* always submit regular-file and block-device reads/writes to the ring in `CoIo`; these fds ignore `O_NONBLOCK`, so the fast path that sockets and pipes use would block the worker thread
+* add `Config::set_io_uring_ring_entries`/`get_io_uring_ring_entries` and the `uring_file_read`/`uring_file_copy` parallel file I/O examples
+* add io_uring integration and stress tests and a dedicated Linux CI job; pin `rcu_cell` to 1.2.5 for the `RcuWeak` API the backend uses
+
 ## v0.3.52
 
 This release hardens the IO and timer paths and overhauls the synchronization primitives.
