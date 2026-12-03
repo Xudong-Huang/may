@@ -13,7 +13,7 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rcu_cell::RcuWeak;
 
@@ -88,17 +88,9 @@ impl IoState {
     /// The compare-and-take is atomic, so a concurrent replacement can never
     /// be removed by the old request's completion.
     pub(crate) fn clear_active(&self, req: &EventData) {
-        // SAFETY: the returned pointer is only inspected for success/failure;
-        // the exchange releases the old weak reference, so it must not be
-        // dereferenced or turned back into a `Weak`.
-        let _ = unsafe {
-            self.active.compare_exchange(
-                req as *const EventData,
-                None,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-        };
+        let _ =
+            self.active
+                .compare_exchange_raw(req, Weak::new(), Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
