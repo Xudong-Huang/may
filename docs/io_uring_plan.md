@@ -61,7 +61,7 @@ compile time, not a conditional inside the epoll selector.
 ```toml
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = { version = "0.7.16", optional = true }
-rcu_cell = { version = "=1.2.5", optional = true }
+rcu_cell = { version = "1.3.4", optional = true }
 
 [features]
 io_uring = ["dep:io-uring", "dep:rcu_cell"]
@@ -69,8 +69,10 @@ io_uring = ["dep:io-uring", "dep:rcu_cell"]
 
 `rcu_cell` provides the lock-free active-request slot (see section 4.2). It
 requires Rust 1.84 and 64-bit targets; both apply to the io_uring backend's
-supported Linux targets. The version is pinned exactly because `rcu_cell`
-1.3.x changed the `RcuWeak` API the backend uses.
+supported Linux targets. The backend clears the slot with
+`RcuWeak::compare_exchange_raw`, added in `rcu_cell` 1.3.4: it compares by the
+request address and takes the new `Weak` by value, so no `unsafe` block and no
+exact `1.2.5` pin are needed.
 
 - Feature is additive and opt-in. `cargo build --features io_uring` compiles
   the ring layer; a default Linux build selects the epoll backend. The
@@ -197,9 +199,10 @@ pub struct EventData {
   no-op. There is no kernel registration, no `io_flag`, no `publish_co`.
   `RcuWeak` gives wait-free reads and lockless writes, so submission and
   completion never block each other on this slot; the slot holds only a `Weak`
-  (no cycle). Clearing a completed request uses `RcuWeak::compare_exchange`
-  (rcu_cell 1.2.5), so it atomically removes only its own registration and can
-  never clear a newer wait.
+  (no cycle). Clearing a completed request uses
+  `RcuWeak::compare_exchange_raw` (`rcu_cell` 1.3.4), comparing against the
+  request address and swapping in `Weak::new()`, so it atomically removes only
+  its own registration and can never clear a newer wait.
 - Each `EventData` keeps a clone of `IoData`'s `Arc<IoState>`, so a completion
   can clear the active slot when it still points at the completing request.
   A second slow-path wait swaps in its own request, marks the previous one

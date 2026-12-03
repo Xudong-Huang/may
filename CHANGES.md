@@ -1,3 +1,7 @@
+## Unreleased
+
+* update `rcu_cell` to 1.3.4 and clear the io_uring active-request slot with its safe `RcuWeak::compare_exchange_raw` (the exact 1.2.5 pin is no longer needed); update `windows-sys` to 0.101
+
 ## v0.3.53
 
 This release adds the completion-based `io_uring` I/O backend for Linux and regular-file access through `CoIo`.
