@@ -183,12 +183,16 @@ impl Semaphore {
                     // keep waiting with the remaining time.
                 }
                 Err(err) => {
-                    // A wake-up may have raced with the timeout. Wakes are
-                    // advisory, so there is no permit to return, but the
-                    // woken state must be passed on to the next waiter.
-                    if cur.leave_wait() {
-                        self.wakeup_one();
-                    }
+                    // Leave the wait, then wake the head of the queue: it
+                    // pops this waiter's cancelled blocker (and any other
+                    // cancelled ones before the first live waiter), and passes
+                    // on a wake-up that raced with the timeout. Without it a
+                    // timed-out blocker stayed queued until the next `post`,
+                    // so a semaphore waited on with timeouts and rarely posted
+                    // grew without bound. Wakes are advisory: a live waiter
+                    // woken here re-checks the counter and queues again.
+                    cur.leave_wait();
+                    self.wakeup_one();
 
                     // now we can safely go with the cancel panic
                     if err == ParkError::Canceled {
@@ -568,5 +572,18 @@ mod tests {
             let waiter = thread::spawn(move || s.wait_timeout(Duration::from_secs(5)));
             assert!(waiter.join().unwrap(), "buffered permit was lost");
         }
+    }
+
+    #[test]
+    fn timed_out_waiters_do_not_accumulate() {
+        let sem = Semphore::new(0);
+        for _ in 0..1000 {
+            assert!(!sem.wait_timeout(Duration::from_millis(1)));
+        }
+        // each timed-out waiter removes its own cancelled blocker
+        assert_eq!(sem.to_wake.len(), 0);
+        // and the semaphore still works
+        sem.post();
+        assert!(sem.wait_timeout(Duration::from_millis(100)));
     }
 }
