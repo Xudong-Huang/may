@@ -1,5 +1,7 @@
 use std::fmt;
 use std::io;
+use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -87,7 +89,67 @@ impl EventSource for Done {
 
 /// coroutines are static generator
 /// the para type is EventResult, the result type is EventSubscriber
-pub type CoroutineImpl = Generator<'static, EventResult, EventSubscriber>;
+///
+/// This is a wrapper rather than a plain alias so that dropping a suspended
+/// coroutine can mark the generator's forced unwind as a cancel window; see
+/// the `Drop` impl. It must stay a single pointer-sized field: the scheduler
+/// and the sync primitives store it in `AtomicOption` and rely on that slot
+/// taking the lock-free inline path.
+pub struct CoroutineImpl(ManuallyDrop<Generator<'static, EventResult, EventSubscriber>>);
+
+// The generator is a single pointer, and the wrapper must not add a field:
+// `AtomicOption<CoroutineImpl>` must keep its lock-free inline path.
+const _: () = assert!(std::mem::size_of::<CoroutineImpl>() == std::mem::size_of::<usize>());
+
+impl CoroutineImpl {
+    #[inline]
+    pub(crate) fn new(gen: Generator<'static, EventResult, EventSubscriber>) -> Self {
+        CoroutineImpl(ManuallyDrop::new(gen))
+    }
+}
+
+impl Deref for CoroutineImpl {
+    type Target = Generator<'static, EventResult, EventSubscriber>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for CoroutineImpl {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl fmt::Debug for CoroutineImpl {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl Drop for CoroutineImpl {
+    fn drop(&mut self) {
+        // A generator that is not done is force-unwound when dropped: it
+        // re-raises `generator::Error::Cancel` at the yield point and unwinds
+        // the coroutine's stack, also while the dropping thread is already
+        // unwinding another panic. That panic bypasses may's
+        // `trigger_cancel_panic`, so without this window the guards dropped
+        // by the body would poison their sync primitives, unlike a normal
+        // may cancellation. Done generators (including pooled ones) skip it.
+        let _cancel_window = if self.0.is_done() {
+            None
+        } else {
+            Some(crate::cancel::CancelUnwindGuard::new())
+        };
+        // SAFETY: the inner generator is dropped exactly once, here. The
+        // wrapper never hands ownership out: `Deref` only exposes references,
+        // so the by-value `Generator::into_raw` cannot be reached through it.
+        unsafe { ManuallyDrop::drop(&mut self.0) };
+    }
+}
 
 #[inline]
 fn get_co_local(co: &CoroutineImpl) -> *mut CoroutineLocal {
@@ -321,7 +383,7 @@ impl Builder {
             co.init_code(closure);
             co
         } else {
-            Gn::new_opt(stack_size, closure)
+            CoroutineImpl::new(Gn::new_opt(stack_size, closure))
         };
 
         let handle = Coroutine::new(name, stack_size);
@@ -611,5 +673,120 @@ pub(crate) fn run_coroutine(mut co: CoroutineImpl) {
             }
             Done::drop_coroutine(co);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coroutine;
+    use crate::sync::Mutex as CoMutex;
+    use crate::yield_now::yield_with;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::Instant;
+
+    /// Event source that publishes the suspended coroutine to the test thread,
+    /// which then drops it (and thus causes the generator's forced unwind).
+    struct Capture(Arc<StdMutex<Option<CoroutineImpl>>>);
+
+    impl EventSource for Capture {
+        fn subscribe(&mut self, co: CoroutineImpl) {
+            *self.0.lock().unwrap() = Some(co);
+        }
+    }
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn wait_for_suspended(slot: &StdMutex<Option<CoroutineImpl>>) -> CoroutineImpl {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(co) = slot.lock().unwrap().take() {
+                return co;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "coroutine did not suspend in time"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A suspended coroutine that is dropped force-unwinds its body with a
+    /// generator `Cancel` panic. Its stack-local drops must be treated as a
+    /// cancellation, not a panic: a `Mutex` guard it held must not poison the
+    /// mutex.
+    ///
+    /// The assertions that require the forced unwind only run when the
+    /// `generator` dependency actually performs one (generator >= 0.8.14);
+    /// older versions leave the suspended stack untouched and run no
+    /// destructor, so the `DropFlag` check skips them.
+    #[test]
+    fn suspended_drop_unwinds_without_poisoning() {
+        let slot = Arc::new(StdMutex::new(None));
+        let mutex = Arc::new(CoMutex::new(0u32));
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        let m = mutex.clone();
+        let d = dropped.clone();
+        let s = slot.clone();
+        unsafe {
+            coroutine::spawn(move || {
+                let _guard = m.lock().unwrap();
+                let _flag = DropFlag(d);
+                let source = Capture(s);
+                yield_with(&source);
+            })
+        };
+
+        let co = wait_for_suspended(&slot);
+        drop(co);
+
+        if dropped.load(Ordering::SeqCst) {
+            // the generator force-unwound the body and its destructors ran
+            assert!(!mutex.is_poisoned());
+            // the Cancel panic is caught at the generator root
+            assert!(!std::thread::panicking());
+        }
+    }
+
+    /// A forced drop nested in an unrelated user panic must restore the
+    /// cancel window before the outer unwind drops its own guards: the user
+    /// panic, unlike the coroutine's forced unwind, poisons the mutex.
+    #[test]
+    fn suspended_drop_during_unrelated_panic_restores_the_cancel_window() {
+        let slot = Arc::new(StdMutex::new(None));
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        let d = dropped.clone();
+        let s = slot.clone();
+        unsafe {
+            coroutine::spawn(move || {
+                let _flag = DropFlag(d);
+                let source = Capture(s);
+                yield_with(&source);
+            })
+        };
+
+        let co = wait_for_suspended(&slot);
+        let mutex = CoMutex::new(0u32);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mutex.lock().unwrap();
+            // dropped first during the unwind, while the user panic is in
+            // flight; its cancel window must not cover `_guard`'s drop
+            let _co = co;
+            panic!("user panic");
+        }));
+
+        assert!(result.is_err());
+        assert!(!std::thread::panicking());
+        assert!(mutex.is_poisoned());
     }
 }

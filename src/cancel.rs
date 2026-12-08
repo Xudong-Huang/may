@@ -19,6 +19,11 @@ use generator::Error;
 // - `poison::done` does not spuriously poison locks whose guards are
 //   dropped by other coroutines during the window
 // - the unwinding coroutine's own drops never re-trigger the cancel panic
+//
+// The flag is also set around a generator-initiated forced unwind when a
+// suspended coroutine is dropped (see `CancelUnwindGuard` and
+// `CoroutineImpl::drop`); that unwind raises `generator::Error::Cancel`
+// directly and never goes through `trigger_cancel_panic`.
 thread_local! {
     static CANCEL_PANICKING: Cell<bool> = const { Cell::new(false) };
 }
@@ -42,6 +47,34 @@ fn set_cancel_panic_flag() {
 #[inline]
 pub(crate) fn clear_cancel_panic_flag() {
     CANCEL_PANICKING.with(|f| f.set(false));
+}
+
+/// RAII guard that marks a thread as running a forced cancel unwind and
+/// restores the previous flag value when dropped.
+///
+/// The generator force-unwinds a suspended coroutine on drop by raising its
+/// own `Error::Cancel` panic at the yield point. That bypasses
+/// `trigger_cancel_panic`, so the coroutine's cancel bit is never set; the
+/// guard supplies the thread-local half of the cancel window instead. It
+/// saves and restores the previous value because a forced drop can itself
+/// occur inside another cancel window.
+pub(crate) struct CancelUnwindGuard {
+    prev: bool,
+}
+
+impl CancelUnwindGuard {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        let prev = CANCEL_PANICKING.with(|f| f.replace(true));
+        CancelUnwindGuard { prev }
+    }
+}
+
+impl Drop for CancelUnwindGuard {
+    #[inline]
+    fn drop(&mut self) {
+        CANCEL_PANICKING.with(|f| f.set(self.prev));
+    }
 }
 
 // the cancel is implemented by triggering a Cancel panic
@@ -210,3 +243,23 @@ impl<T: CancelIo> CancelImpl<T> {
 }
 
 pub type Cancel = CancelImpl<CancelIoImpl>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_unwind_guard_nests_and_restores() {
+        assert!(!cancel_panic_in_flight());
+        let outer = CancelUnwindGuard::new();
+        assert!(cancel_panic_in_flight());
+        {
+            let _inner = CancelUnwindGuard::new();
+            assert!(cancel_panic_in_flight());
+        }
+        // the inner guard restores the outer window, not the default
+        assert!(cancel_panic_in_flight());
+        drop(outer);
+        assert!(!cancel_panic_in_flight());
+    }
+}
