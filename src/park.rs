@@ -89,6 +89,14 @@ impl Park {
     #[inline]
     pub(crate) fn unpark_impl(&self, b_sync: bool) {
         if !self.state.swap(true, Ordering::AcqRel) {
+            // The token store above and the waiter registration in
+            // `subscribe` are concurrent writes to different atomics. With
+            // only a release store and an acquire load on each side,
+            // store buffering can let both miss each other: `subscribe`
+            // loads a stale `state` and suspends, while this `wake_up` finds
+            // an empty `wait_co`, leaving the coroutine parked forever.
+            // Fence both sides of the handshake.
+            std::sync::atomic::fence(Ordering::SeqCst);
             self.wake_up(b_sync);
         }
     }
@@ -207,6 +215,15 @@ impl EventSource for Park {
 
         // register the coroutine
         self.wait_co.store(wait_co.clone());
+
+        // The waiter half of the register-then-check handshake with
+        // `unpark_impl`: the registration must be visible to `wake_up`'s
+        // take whenever the state load below misses the unpark's token.
+        // `AtomicOption::store` is only a release store and the following
+        // load is acquire, so on a store-buffering machine both sides could
+        // miss each other and strand the coroutine; pair the fence here with
+        // the one in `unpark_impl`.
+        std::sync::atomic::fence(Ordering::SeqCst);
 
         // re-check the state, only clear once after resume
         if self.state.load(Ordering::Acquire) {
