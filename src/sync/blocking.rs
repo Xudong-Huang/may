@@ -288,6 +288,13 @@ impl SyncBlocker {
         self.status.load(Ordering::Acquire) == UNPARKED
     }
 
+    /// Whether the waiter left via [`leave_wait`] without taking the resource,
+    /// so its blocker is only waiting to be dropped from a queue.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.status.load(Ordering::Acquire) == CANCELLED
+    }
+
     #[inline]
     pub fn park(&self, timeout: Option<Duration>) -> Result<(), ParkError> {
         // the claim word must not be reset here: a producer's `try_hand_off`

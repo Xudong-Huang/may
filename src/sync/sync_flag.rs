@@ -80,6 +80,32 @@ impl SyncFlag {
         }
     }
 
+    /// Drop released blockers from the head of the queue without waking a
+    /// live waiter.
+    ///
+    /// A waiter that times out leaves a released blocker behind; draining it
+    /// when the wait ends keeps a timeout-polling loop from accumulating one
+    /// blocker per timeout while the flag stays unfired. The first live
+    /// blocker is put back and the walk stops: it cannot be dropped, and a
+    /// later `fire` (or a later timeout) drains the released blockers behind
+    /// it once it reaches the head.
+    #[inline]
+    fn drain_released(&self) {
+        while let Some(w) = self.to_wake.pop() {
+            if w.is_cancelled() {
+                continue;
+            }
+            // A live blocker is put back untouched: `fire` is level-triggered,
+            // so if it raced with the re-push, `is_fired` below broadcasts
+            // again and collects the waiter the fire may have missed.
+            self.to_wake.push(w);
+            if self.is_fired() {
+                self.wakeup_all();
+            }
+            return;
+        }
+    }
+
     // return false if timeout
     fn wait_timeout_impl(&self, dur: Option<Duration>) -> bool {
         // try wait first
@@ -113,6 +139,10 @@ impl SyncFlag {
                 // lost for the remaining waiters
                 if cur.leave_wait() {
                     self.fire();
+                } else {
+                    // no fire consumed this wake: drop the released blockers
+                    // now instead of waiting for a fire that may never come
+                    self.drain_released();
                 }
 
                 // now we can safely go with the cancel panic
@@ -140,9 +170,10 @@ impl SyncFlag {
     /// Same as [`wait`](Self::wait), but returns `false` if the timeout
     /// expired before the flag was fired.
     ///
-    /// A timed-out waiter leaves its blocker in the internal queue until a
-    /// later `fire` pops it, so a timeout-polling loop retains one blocker
-    /// per timeout until the flag is fired.
+    /// A timed-out waiter leaves the wake-up list when it returns: the timeout
+    /// path drops released blockers from the head of the queue (putting the
+    /// first live waiter back), so polling an unfired flag with timeouts does
+    /// not accumulate one blocker per timeout.
     ///
     /// # Panics
     ///
@@ -312,5 +343,59 @@ mod tests {
         assert!(flag.is_fired());
         // the fired state wakes future waiters immediately
         flag.wait();
+    }
+
+    /// A timed-out waiter must remove its own released blocker: polling an
+    /// unfired flag must not grow the queue.
+    #[test]
+    fn timed_out_waiters_do_not_accumulate() {
+        let flag = SyncFlag::new();
+        for _ in 0..1000 {
+            assert!(!flag.wait_timeout(Duration::from_millis(1)));
+        }
+        assert_eq!(flag.to_wake.len(), 0);
+        // the flag still works afterwards
+        flag.fire();
+        assert!(flag.is_fired());
+        flag.wait();
+    }
+
+    /// The timeout drain must put a live blocker back instead of waking it:
+    /// the wait returns `true` on any park wake, so a spurious wake would
+    /// report an unfired flag as fired.
+    #[test]
+    fn timeout_drain_does_not_wake_live_waiters() {
+        use crate::sleep::sleep;
+        use std::sync::mpsc::{channel, TryRecvError};
+
+        let flag = Arc::new(SyncFlag::new());
+        let (tx, rx) = channel();
+
+        let f = flag.clone();
+        let live = go!(move || {
+            f.wait();
+            tx.send(()).unwrap();
+        });
+        // wait until the live waiter has enqueued
+        for _ in 0..1000 {
+            if flag.to_wake.len() == 1 {
+                break;
+            }
+            sleep(Duration::from_millis(1));
+        }
+        assert_eq!(flag.to_wake.len(), 1);
+
+        for _ in 0..100 {
+            assert!(!flag.wait_timeout(Duration::from_millis(1)));
+        }
+
+        // the live waiter is still parked; only its blocker and the last
+        // timed-out blocker remain queued
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        assert!(flag.to_wake.len() <= 2);
+
+        flag.fire();
+        live.join().unwrap();
+        rx.recv().unwrap();
     }
 }

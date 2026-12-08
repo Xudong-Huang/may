@@ -142,8 +142,10 @@ impl Semaphore {
             self.to_wake.push(cur.clone());
             if self.try_wait() {
                 // mark the blocker released so a later wake-up skips it
-                // instead of handing the wake-up to a waiter that is gone
+                // instead of handing the wake-up to a waiter that is gone;
+                // drain it now rather than leaving it for a later wake-up
                 cur.leave_wait();
+                self.wakeup_one();
                 return WaitStatus::Acquired;
             }
 
@@ -152,6 +154,7 @@ impl Semaphore {
             // one that happens afterwards wakes the blocker via `wake_all`.
             if stop() {
                 cur.leave_wait();
+                self.wakeup_one();
                 return WaitStatus::Stopped;
             }
 
@@ -173,9 +176,10 @@ impl Semaphore {
                     // consumed for this waiter, so pass it on to the next one
                     // before unwinding.
                     if cancel_pending() {
-                        if cur.leave_wait() {
-                            self.wakeup_one();
-                        }
+                        // drain this blocker and forward a wake-up that
+                        // raced with the cancel
+                        cur.leave_wait();
+                        self.wakeup_one();
                         trigger_cancel_panic();
                     }
                     // advisory wake-up: re-check the counter. If another
@@ -183,14 +187,11 @@ impl Semaphore {
                     // keep waiting with the remaining time.
                 }
                 Err(err) => {
-                    // Leave the wait, then wake the head of the queue: it
-                    // pops this waiter's cancelled blocker (and any other
-                    // cancelled ones before the first live waiter), and passes
-                    // on a wake-up that raced with the timeout. Without it a
-                    // timed-out blocker stayed queued until the next `post`,
-                    // so a semaphore waited on with timeouts and rarely posted
-                    // grew without bound. Wakes are advisory: a live waiter
-                    // woken here re-checks the counter and queues again.
+                    // Mark this blocker released, then drain from the head of
+                    // the queue: released blockers (this one, unless a live
+                    // waiter precedes it) are dropped instead of stranded, and
+                    // a wake-up that raced with the timeout is passed on to
+                    // the next live waiter.
                     cur.leave_wait();
                     self.wakeup_one();
 
@@ -220,9 +221,10 @@ impl Semaphore {
     /// Same as [`wait`](Self::wait), but returns `false` if the timeout
     /// expired before a permit became available.
     ///
-    /// A timed-out waiter leaves its blocker in the internal queue until a
-    /// later wakeup drains it, so a timeout-polling loop retains one blocker
-    /// per timeout until the next `post`.
+    /// A timed-out waiter leaves the wake-up list when it returns: the timeout
+    /// path drains released blockers from the head of the queue (stopping at
+    /// the first live waiter), so a timeout-polling loop does not accumulate
+    /// one blocker per timeout waiting for the next `post`.
     ///
     /// # Panics
     ///

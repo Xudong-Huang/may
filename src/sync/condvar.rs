@@ -37,11 +37,12 @@ impl WaitTimeoutResult {
 /// waiter is currently queued.
 pub struct Condvar {
     // the waiting blocker list
-    // NOTE: a blocker that exits the wait via timeout/cancel without being
-    // notified stays in the queue (leave_wait has marked its status
-    // `CANCELLED`) until a notify pops it, so the signal can be forwarded to
-    // the next live waiter. If a condvar is never notified again, those
-    // blockers are retained for the lifetime of the condvar.
+    // NOTE: a blocker that exits the wait via timeout/cancel is marked
+    // `CANCELLED` by `leave_wait`, and the departing waiter then runs
+    // `notify_one` to drain released blockers from the head of the queue
+    // (waking the first live waiter is a permitted spurious wakeup). This
+    // forwards a notification that raced with the departure, and keeps a
+    // rarely-notified condvar from retaining one blocker per timed-out wait.
     to_wake: SegQueue<Arc<SyncBlocker>>,
     // used to verify the same mutex instance
     mutex: AtomicUsize,
@@ -82,9 +83,16 @@ impl Condvar {
         // re-lock below: the re-lock can block indefinitely, and a notify that
         // pops our blocker while we are blocked must forward the signal to the
         // next live waiter instead of delivering it to a waiter that is already
-        // leaving. `leave_wait` registers it atomically against the notifier,
-        // and reports whether the signal arrived anyway so it can be forwarded.
-        if ret.is_err() && cur.leave_wait() {
+        // leaving. `leave_wait` registers it atomically against the notifier;
+        // the notify below forwards a signal that arrived anyway, or drains
+        // our released blocker if none did.
+        //
+        // The notify runs even when we left first: it drains released blockers
+        // from the head of the queue, so a condvar that is never notified does
+        // not retain one blocker per timed-out wait. Condvars permit spurious
+        // wakeups, so waking the first live waiter here is harmless.
+        if ret.is_err() {
+            cur.leave_wait();
             self.notify_one();
         }
 
@@ -101,7 +109,11 @@ impl Condvar {
         // canceled waiter: an `Ok` park consumed a notification that has to be
         // passed on, and the caller has to unwind either way.
         if cancel_pending() {
-            if ret.is_ok() && cur.leave_wait() {
+            if ret.is_ok() {
+                // same release action as above: forward a notification that
+                // raced with the deferred cancel, and drain our blocker if
+                // none did
+                cur.leave_wait();
                 self.notify_one();
             }
             ret = Err(ParkError::Canceled);
@@ -528,9 +540,25 @@ mod tests {
         drop(g);
     }
 
+    /// A timed-out waiter must drop its own released blocker: a condvar that
+    /// is never notified must not retain one blocker per timed-out wait.
+    #[test]
+    fn timed_out_waiters_do_not_accumulate() {
+        let m = Mutex::new(());
+        let c = Condvar::new();
+        let mut g = m.lock().unwrap();
+        for _ in 0..100 {
+            let (guard, _) = c.wait_timeout(g, Duration::from_millis(1)).unwrap();
+            g = guard;
+        }
+        assert_eq!(c.to_wake.len(), 0);
+        drop(g);
+    }
+
     // regression: a waiter that timed out before the notify must not
-    // consume the signal meant for the live waiter queued behind it — its
-    // released blocker stays in the queue and notify_one has to skip it
+    // consume the signal meant for a later live waiter; the timeout path
+    // drops its own released blocker, so the notify reaches the live waiter
+    // directly
     #[test]
     fn test_timed_out_waiter_forwards_notify() {
         let m = Arc::new(Mutex::new(()));
@@ -544,8 +572,8 @@ mod tests {
         let (tx1, rx1) = channel(); // W1 timed out and left the wait
         let (tx2, rx2) = channel(); // W2 holds the mutex, about to park
 
-        // W1: first in the condvar queue, times out before any notify
-        // shows up, so its blocker stays queued in the released state
+        // W1: first in the condvar queue, times out before any notify shows
+        // up; its timeout path drops the released blocker
         let h1 = go!(move || {
             let g = m1.lock().unwrap();
             let (g, to) = c1.wait_timeout(g, Duration::from_millis(10)).unwrap();
@@ -556,9 +584,7 @@ mod tests {
             tx1.send(()).unwrap();
         });
 
-        // wait until W1 has left: its released blocker is queued before W2
-        // exists, so the queue order does not depend on how the two waiters
-        // get scheduled
+        // wait until W1 has left before W2 exists
         rx1.recv().unwrap();
 
         // W2: second in the queue, must receive the forwarded signal
@@ -574,7 +600,7 @@ mod tests {
         // blocker is queued when the notify below pops it
         rx2.recv().unwrap();
         let g = m3.lock().unwrap();
-        // pops W1's released blocker first: it must forward to W2
+        // W2 must receive the signal even though W1 timed out first
         c3.notify_one();
         drop(g);
         h1.join().unwrap();
@@ -631,7 +657,8 @@ mod tests {
         // does not depend on it, since a W1 that has not run yet takes the
         // wake itself and forwards the signal in wait_impl instead
         sleep(Duration::from_millis(100));
-        // pops W1's blocker: the signal must be forwarded to W2
+        // W1's cancel path drains its blocker and may already wake W2;
+        // this notify must not leave W2 stranded either
         c3.notify_one();
         drop(g);
         assert!(h1.join().is_err());
@@ -642,56 +669,28 @@ mod tests {
     // — a recursive notify_one would overflow the coroutine stack
     #[test]
     fn test_notify_one_release_chain() {
+        use crate::sync::blocking::SyncBlocker;
+
         const N: usize = 500;
 
-        let m = Arc::new(Mutex::new(()));
         let c = Arc::new(Condvar::new());
-        let (tx_timeout, rx_timeout) = channel();
-        let (tx_live, rx_live) = channel();
-        let mut handles = vec![];
-        for _ in 0..N - 1 {
-            let m = m.clone();
-            let c = c.clone();
-            let tx = tx_timeout.clone();
-            handles.push(go!(move || {
-                let g = m.lock().unwrap();
-                let (g, to) = c.wait_timeout(g, Duration::from_millis(10)).unwrap();
-                assert!(to.timed_out());
-                drop(g);
-                tx.send(()).unwrap();
-            }));
+        // build the release chain directly: released blockers followed by a
+        // live one, the shape a cancel/timeout storm leaves behind
+        for _ in 0..N {
+            let b = SyncBlocker::current();
+            // leaving first marks the blocker released; it stays queued
+            assert!(!b.leave_wait());
+            c.to_wake.push(b);
         }
-        drop(tx_timeout);
+        let live = SyncBlocker::current();
+        c.to_wake.push(live.clone());
 
-        // wait for all timed-out waiters to exit: their released blockers
-        // stay in the condvar queue, so they are guaranteed to be ahead of
-        // the live waiter spawned below, without relying on a sleep
-        for _ in 0..N - 1 {
-            rx_timeout.recv().unwrap();
-        }
+        // run the notify on a coroutine stack: walking the chain must not
+        // recurse
+        let c2 = c.clone();
+        go!(move || c2.notify_one()).join().unwrap();
 
-        // live waiter: enqueues last, must receive the forwarded signal
-        let m_live = m.clone();
-        let c_live = c.clone();
-        let h = go!(move || {
-            let g = m_live.lock().unwrap();
-            tx_live.send(()).unwrap(); // about to park below
-            let (g, to) = c_live.wait_timeout(g, Duration::from_secs(2)).unwrap();
-            assert!(!to.timed_out());
-            drop(g);
-        });
-
-        rx_live.recv().unwrap();
-        // blocks until the live waiter's wait unlocks the mutex, so the
-        // notify below finds its blocker in the queue
-        let g = m.lock().unwrap();
-        drop(g);
-        // walks the whole release chain and wakes the live waiter
-        c.notify_one();
-
-        for h in handles {
-            h.join().unwrap();
-        }
-        h.join().unwrap();
+        assert!(live.is_unparked());
+        assert_eq!(c.to_wake.len(), 0);
     }
 }
