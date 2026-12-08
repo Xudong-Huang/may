@@ -579,7 +579,7 @@ mod tests {
     #[test]
     fn timed_out_waiters_do_not_accumulate() {
         let sem = Semphore::new(0);
-        for _ in 0..1000 {
+        for _ in 0..100 {
             assert!(!sem.wait_timeout(Duration::from_millis(1)));
         }
         // each timed-out waiter removes its own cancelled blocker

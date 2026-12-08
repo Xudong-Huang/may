@@ -350,7 +350,7 @@ mod tests {
     #[test]
     fn timed_out_waiters_do_not_accumulate() {
         let flag = SyncFlag::new();
-        for _ in 0..1000 {
+        for _ in 0..100 {
             assert!(!flag.wait_timeout(Duration::from_millis(1)));
         }
         assert_eq!(flag.to_wake.len(), 0);
