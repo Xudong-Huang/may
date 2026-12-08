@@ -435,6 +435,7 @@ fn yield_from_gen() {
 fn unpark() {
     let mut a = 0;
     let mut b = 0;
+    let (first_park_tx, first_park_rx) = std::sync::mpsc::channel();
     coroutine::scope(|scope| {
         let h = go!(scope, || {
             let co = coroutine::current();
@@ -445,14 +446,21 @@ fn unpark() {
             coroutine::park();
             a = 10;
             b += a;
+            // Report that the child's own unpark token has been consumed.
+            // The parent must not unpark before this point: park tokens
+            // coalesce, so an early parent unpark would merge with the
+            // child's own token, the first `park` would consume both, and
+            // the second `park` would wait forever. The old fixed sleep
+            // only narrowed that window; it hung whenever the child was
+            // not scheduled within 100ms (seen on the windows-latest
+            // release test job).
+            first_park_tx.send(()).unwrap();
             coroutine::park();
         });
 
-        // seems this could happened before the inner unpark
-        // it depends on how many coroutines are running
-        // if the test_sleep spawns too many within the same time span
-        // this could be fail due to schedule latency. default 1 worker
-        thread::sleep(Duration::from_millis(100));
+        first_park_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("child did not consume its own unpark token");
         h.coroutine().unpark();
     });
 
