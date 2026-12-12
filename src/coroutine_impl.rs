@@ -57,7 +57,9 @@ pub trait EventSource {
 pub struct Done;
 
 impl Done {
-    fn drop_coroutine(co: CoroutineImpl) {
+    /// `overflowed` is set when the coroutine ended with the generator's
+    /// `Error::StackErr`, i.e. it ran into its stack guard page.
+    fn drop_coroutine(co: CoroutineImpl, overflowed: bool) {
         // assert!(co.is_done(), "unfinished coroutine detected");
         // just consume the coroutine
         // destroy the local storage
@@ -66,7 +68,10 @@ impl Done {
 
         // recycle the coroutine
         let (size, used) = co.stack_usage();
-        if used == size {
+        // The usage check alone misses most overflows: without full usage
+        // tracking (odd stack size) only a few words at the bottom of the
+        // stack are sampled, and an overflowing frame need not write them.
+        if overflowed || used == size {
             eprintln!("stack overflow detected, size={size}");
             ::std::process::exit(1);
         }
@@ -83,7 +88,7 @@ impl Done {
 
 impl EventSource for Done {
     fn subscribe(&mut self, co: CoroutineImpl) {
-        Self::drop_coroutine(co);
+        Self::drop_coroutine(co, false);
     }
 }
 
@@ -658,7 +663,12 @@ pub(crate) fn run_coroutine(mut co: CoroutineImpl) {
             let local = unsafe { &mut *get_co_local(&co) };
             let join = local.get_join();
             // set the panic data
+            let mut overflowed = false;
             if let Some(panic) = co.get_panic_data() {
+                overflowed = matches!(
+                    panic.downcast_ref::<generator::Error>(),
+                    Some(generator::Error::StackErr)
+                );
                 join.set_panic_data(panic);
             }
             // trigger the join here
@@ -671,7 +681,7 @@ pub(crate) fn run_coroutine(mut co: CoroutineImpl) {
             if !std::thread::panicking() {
                 crate::cancel::clear_cancel_panic_flag();
             }
-            Done::drop_coroutine(co);
+            Done::drop_coroutine(co, overflowed);
         }
     }
 }
