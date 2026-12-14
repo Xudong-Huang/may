@@ -72,18 +72,8 @@ impl Done {
         // tracking (odd stack size) only a few words at the bottom of the
         // stack are sampled, and an overflowing frame need not write them.
         if overflowed || used == size {
-            match config().get_stack_overflow_hook() {
-                Some(hook) => {
-                    hook(local.get_co());
-                    // the stack was abandoned in an unknown state: drop it
-                    // instead of returning it to the pool
-                    return;
-                }
-                None => {
-                    eprintln!("stack overflow detected, size={size}");
-                    ::std::process::exit(1);
-                }
-            }
+            eprintln!("stack overflow detected, size={size}");
+            ::std::process::exit(1);
         }
         // show the actual used stack size in debug log
         if local.get_co().stack_size() & 1 == 1 {
