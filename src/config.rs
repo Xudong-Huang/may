@@ -4,6 +4,9 @@
 #[cfg(feature = "io_timeout")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use crate::coroutine::Coroutine;
 
 // default stack size, in usize
 // windows has a minimal size as 0x4a8!!!!
@@ -33,6 +36,9 @@ static POLL_TIMEOUT_NS: AtomicU64 = AtomicU64::new(10_000_000);
 
 // Should cores be pinned?
 static PIN_WORKERS: AtomicBool = AtomicBool::new(true);
+
+// Called for a coroutine that overflowed its stack, instead of exiting
+static STACK_OVERFLOW_HOOK: Mutex<Option<fn(&Coroutine)>> = Mutex::new(None);
 
 /// `May` Configuration type
 pub struct Config;
@@ -130,6 +136,36 @@ impl Config {
     /// get the default coroutine stack size
     pub fn get_stack_size(&self) -> usize {
         STACK_SIZE.load(Ordering::Acquire)
+    }
+
+    /// set the function that is called when a coroutine overflows its stack
+    ///
+    /// By default an overflow ends the process: `stack overflow detected` is
+    /// printed to stderr and the process exits with code 1. A hook replaces
+    /// that, for example to log the coroutine's name and exit with a code of
+    /// its own.
+    ///
+    /// The hook gets the handle of the overflowed coroutine and runs on the
+    /// worker thread that was running it, outside of any coroutine, so it
+    /// must not block.
+    ///
+    /// If the hook returns, the process keeps running and joining the
+    /// coroutine returns an error. The coroutine's stack was abandoned, not
+    /// unwound: no destructor of a value on it has run, so whatever those
+    /// values owned (locks, sockets, memory) stays held for the life of the
+    /// process.
+    pub fn set_stack_overflow_hook(&self, hook: fn(&Coroutine)) -> &Self {
+        *STACK_OVERFLOW_HOOK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
+        self
+    }
+
+    /// get the stack overflow hook, if one is set
+    pub(crate) fn get_stack_overflow_hook(&self) -> Option<fn(&Coroutine)> {
+        *STACK_OVERFLOW_HOOK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Get the current poll timeout
