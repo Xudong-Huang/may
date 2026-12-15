@@ -19,12 +19,14 @@ use crate::timeout_list;
 use crate::yield_now::set_co_para;
 use may_queue::mpsc::Queue;
 
-cfg_if::cfg_if! {
-    if #[cfg(feature = "crossbeam_queue_steal")] {
+cfg_select! {
+    feature = "crossbeam_queue_steal" => {
         use crate::crossbeam_queue_shim::{self as spmc, Local, Steal};
-    } else if #[cfg(feature = "work_steal")] {
+    }
+    feature = "work_steal" => {
         use may_queue::spmc::{self, Local, Steal};
-    } else {
+    }
+    _ => {
         use may_queue::spsc::Queue as Local;
     }
 }
