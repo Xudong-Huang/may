@@ -1,6 +1,6 @@
 use std::hint::cold_path;
 
-#[inline]
+#[inline(always)]
 pub const fn likely(b: bool) -> bool {
     if !b {
         cold_path()
@@ -8,7 +8,7 @@ pub const fn likely(b: bool) -> bool {
     b
 }
 
-#[inline]
+#[inline(always)]
 pub const fn unlikely(b: bool) -> bool {
     if b {
         cold_path()
