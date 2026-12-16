@@ -35,7 +35,7 @@ impl<'a> SocketWrite<'a> {
         }
     }
 
-    pub fn done(&mut self) -> io::Result<usize> {
+    pub fn done(self) -> io::Result<usize> {
         loop {
             co_io_result(self.is_coroutine)?;
 
@@ -58,7 +58,7 @@ impl<'a> SocketWrite<'a> {
             }
 
             // the result is still WouldBlock, need to try again
-            yield_with_io(self, self.is_coroutine);
+            yield_with_io(&self, self.is_coroutine);
         }
     }
 }

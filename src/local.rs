@@ -85,7 +85,6 @@ pub struct IdHasher {
 
 impl Hasher for IdHasher {
     fn write(&mut self, _bytes: &[u8]) {
-        // TODO: need to do something sensible
         panic!("can only hash u64");
     }
 

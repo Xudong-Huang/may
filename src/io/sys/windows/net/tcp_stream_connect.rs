@@ -12,7 +12,6 @@ use crate::coroutine_impl::co_cancel_data;
 use crate::coroutine_impl::{is_coroutine, CoroutineImpl, EventSource};
 #[cfg(feature = "io_cancel")]
 use crate::io::cancel::CancelIoData;
-use crate::io::OptionCell;
 use crate::net::TcpStream;
 use crate::scheduler::get_scheduler;
 use crate::sync::delay_drop::DelayDrop;
@@ -20,7 +19,7 @@ use windows_sys::Win32::Foundation::*;
 
 pub struct TcpStreamConnect {
     io_data: Arc<EventData>,
-    stream: OptionCell<std::net::TcpStream>,
+    stream: std::net::TcpStream,
     #[cfg(feature = "io_timeout")]
     timeout: Option<Duration>,
     addr: SocketAddr,
@@ -71,7 +70,7 @@ impl TcpStreamConnect {
                         add_socket(&s).map(|_io| TcpStreamConnect {
                             io_data: Arc::new(EventData::new(s.as_raw_socket() as HANDLE)),
                             addr,
-                            stream: OptionCell::new(s),
+                            stream: s,
                             #[cfg(feature = "io_timeout")]
                             timeout,
                             can_drop: DelayDrop::new(),
@@ -82,9 +81,16 @@ impl TcpStreamConnect {
             })
     }
 
-    pub fn done(&mut self) -> io::Result<TcpStream> {
+    /// The Windows backend submits `ConnectEx`; it must not call `connect`
+    /// first.
+    #[inline]
+    pub fn check_connected(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    pub fn done(self) -> io::Result<TcpStream> {
         co_io_result(&self.io_data, self.is_coroutine)?;
-        let stream = self.stream.take();
+        let stream = self.stream;
         connect_complete(stream.as_raw_socket())?;
         Ok(TcpStream::from_stream(stream, IoData))
     }

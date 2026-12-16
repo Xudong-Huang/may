@@ -43,7 +43,7 @@ impl<'a> PipeRead<'a> {
         }
     }
 
-    pub fn done(&mut self) -> io::Result<usize> {
+    pub fn done(self) -> io::Result<usize> {
         match co_io_result(&self.io_data, self.is_coroutine) {
             // we should treat the broken pipe as read to end
             Err(ref e) if Some(ERROR_BROKEN_PIPE as i32) == e.raw_os_error() => Ok(0),

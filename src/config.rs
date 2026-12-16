@@ -6,7 +6,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // default stack size, in usize
-// windows has a minimal size as 0x4a8!!!!
 // 0x2000 words = 64KB on 64-bit systems. Cancellation is delivered by
 // unwinding with a `Cancel` panic, and on macOS arm64 a release build can
 // spend roughly 43KB of the coroutine stack in the unwinder alone (libunwind

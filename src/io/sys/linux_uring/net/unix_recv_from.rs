@@ -48,7 +48,7 @@ impl<'a> UnixRecvFrom<'a> {
         }
     }
 
-    pub fn done(&mut self) -> io::Result<(usize, SocketAddr)> {
+    pub fn done(self) -> io::Result<(usize, SocketAddr)> {
         co_io_result(&self.event_data, self.is_coroutine)?;
         self.socket.recv_from(self.buf)
     }

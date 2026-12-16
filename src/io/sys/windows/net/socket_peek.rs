@@ -44,7 +44,7 @@ impl<'a> SocketPeek<'a> {
         }
     }
 
-    pub fn done(&mut self) -> io::Result<usize> {
+    pub fn done(self) -> io::Result<usize> {
         co_io_result(&self.io_data, self.is_coroutine)
     }
 }

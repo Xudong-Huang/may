@@ -79,11 +79,9 @@ impl UnixStream {
 
         let mut c = net_impl::UnixStreamConnect::new(path)?;
 
-        if c.check_connected()? {
-            return c.done();
+        if !c.check_connected()? {
+            yield_with_io(&c, c.is_coroutine);
         }
-
-        yield_with_io(&c, c.is_coroutine);
         c.done()
     }
 
@@ -449,7 +447,7 @@ impl UnixListener {
             }
         }
 
-        let mut a = net_impl::UnixListenerAccept::new(self)?;
+        let a = net_impl::UnixListenerAccept::new(self)?;
         yield_with_io(&a, a.is_coroutine);
         a.done()
     }
@@ -822,7 +820,7 @@ impl UnixDatagram {
             }
         }
 
-        let mut reader = net_impl::UnixRecvFrom::new(self, buf);
+        let reader = net_impl::UnixRecvFrom::new(self, buf);
         yield_with_io(&reader, reader.is_coroutine);
         reader.done()
     }
@@ -856,7 +854,7 @@ impl UnixDatagram {
             }
         }
 
-        let mut reader = net_impl::SocketRead::new(
+        let reader = net_impl::SocketRead::new(
             &self.0,
             buf,
             #[cfg(feature = "io_timeout")]
@@ -901,7 +899,7 @@ impl UnixDatagram {
             }
         }
 
-        let mut writer = net_impl::UnixSendTo::new(self, buf, path.as_ref())?;
+        let writer = net_impl::UnixSendTo::new(self, buf, path.as_ref())?;
         yield_with_io(&writer, writer.is_coroutine);
         writer.done()
     }
@@ -938,7 +936,7 @@ impl UnixDatagram {
             }
         }
 
-        let mut writer = net_impl::SocketWrite::new(
+        let writer = net_impl::SocketWrite::new(
             &self.0,
             buf,
             #[cfg(feature = "io_timeout")]

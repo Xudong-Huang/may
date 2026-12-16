@@ -15,15 +15,14 @@ use crate::coroutine_impl::co_cancel_data;
 use crate::coroutine_impl::{is_coroutine, CoroutineImpl, EventSource};
 #[cfg(feature = "io_cancel")]
 use crate::io::sys::cancel::CancelIoData;
-use crate::io::OptionCell;
 use crate::net::TcpStream;
 use crate::scheduler::get_scheduler;
 use crate::sync::delay_drop::DelayDrop;
 
 pub struct TcpStreamConnect {
     event_data: Arc<EventData>,
-    io_data: OptionCell<IoData>,
-    stream: OptionCell<Socket>,
+    io_data: IoData,
+    stream: Socket,
     addr: SockAddr,
     #[cfg(feature = "io_timeout")]
     timeout: Option<Duration>,
@@ -51,8 +50,8 @@ impl TcpStreamConnect {
 
         Ok(TcpStreamConnect {
             event_data,
-            io_data: OptionCell::new(io),
-            stream: OptionCell::new(socket),
+            io_data: io,
+            stream: socket,
             addr: addr.into(),
             #[cfg(feature = "io_timeout")]
             timeout,
@@ -68,10 +67,10 @@ impl TcpStreamConnect {
         Ok(false)
     }
 
-    pub fn done(&mut self) -> io::Result<TcpStream> {
+    pub fn done(self) -> io::Result<TcpStream> {
         co_io_result(&self.event_data, self.is_coroutine)?;
-        let stream: std::net::TcpStream = self.stream.take().into();
-        Ok(TcpStream::from_stream(stream, self.io_data.take()))
+        let stream: std::net::TcpStream = self.stream.into();
+        Ok(TcpStream::from_stream(stream, self.io_data))
     }
 }
 

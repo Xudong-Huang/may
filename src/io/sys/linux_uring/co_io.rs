@@ -198,7 +198,7 @@ impl<T: AsRawFd> CoIo<T> {
             }
         }
 
-        let mut reader = net_impl::SocketPeek::new(
+        let reader = net_impl::SocketPeek::new(
             self,
             buf,
             #[cfg(feature = "io_timeout")]
@@ -227,7 +227,7 @@ impl<T: AsRawFd + Read> Read for CoIo<T> {
             }
         }
 
-        let mut reader = net_impl::SocketRead::new(
+        let reader = net_impl::SocketRead::new(
             self,
             buf,
             #[cfg(feature = "io_timeout")]
@@ -256,7 +256,7 @@ impl<T: AsRawFd + Write> Write for CoIo<T> {
             }
         }
 
-        let mut writer = net_impl::SocketWrite::new(
+        let writer = net_impl::SocketWrite::new(
             self,
             buf,
             #[cfg(feature = "io_timeout")]

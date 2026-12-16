@@ -34,7 +34,7 @@ impl<'a> UnixListenerAccept<'a> {
         })
     }
 
-    pub fn done(&mut self) -> io::Result<(UnixStream, SocketAddr)> {
+    pub fn done(self) -> io::Result<(UnixStream, SocketAddr)> {
         let fd = co_io_result(&self.event_data, self.is_coroutine)? as libc::c_int;
         let stream = unsafe { net::UnixStream::from_raw_fd(fd) };
         stream.set_nonblocking(true)?;

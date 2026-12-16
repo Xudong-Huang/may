@@ -34,7 +34,7 @@ impl<'a> TcpListenerAccept<'a> {
         })
     }
 
-    pub fn done(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
+    pub fn done(self) -> io::Result<(TcpStream, SocketAddr)> {
         let fd = co_io_result(&self.event_data, self.is_coroutine)? as libc::c_int;
         // Accept returns the new socket; SOCK_NONBLOCK | SOCK_CLOEXEC were
         // passed with the Accept SQE.

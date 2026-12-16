@@ -42,7 +42,7 @@ impl<'a> UdpRecvFrom<'a> {
         }
     }
 
-    pub fn done(&mut self) -> io::Result<(usize, SocketAddr)> {
+    pub fn done(self) -> io::Result<(usize, SocketAddr)> {
         let size = co_io_result(&self.io_data, self.is_coroutine)?;
         let addr = self
             .addr

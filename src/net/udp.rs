@@ -99,7 +99,7 @@ impl UdpSocket {
             }
         }
 
-        let mut writer = net_impl::UdpSendTo::new(self, buf, addr)?;
+        let writer = net_impl::UdpSendTo::new(self, buf, addr)?;
         yield_with_io(&writer, writer.is_coroutine);
         writer.done()
     }
@@ -128,7 +128,7 @@ impl UdpSocket {
             }
         }
 
-        let mut reader = net_impl::UdpRecvFrom::new(self, buf);
+        let reader = net_impl::UdpRecvFrom::new(self, buf);
         yield_with_io(&reader, reader.is_coroutine);
         reader.done()
     }
@@ -152,7 +152,7 @@ impl UdpSocket {
             }
         }
 
-        let mut writer = net_impl::SocketWrite::new(
+        let writer = net_impl::SocketWrite::new(
             self,
             buf,
             #[cfg(feature = "io_timeout")]
@@ -181,7 +181,7 @@ impl UdpSocket {
             }
         }
 
-        let mut reader = net_impl::SocketRead::new(
+        let reader = net_impl::SocketRead::new(
             self,
             buf,
             #[cfg(feature = "io_timeout")]
@@ -337,8 +337,6 @@ impl AsRawSocket for UdpSocket {
 #[cfg(windows)]
 impl FromRawSocket for UdpSocket {
     unsafe fn from_raw_socket(s: RawSocket) -> UdpSocket {
-        // TODO: set the time out info here
-        // need to set the read/write timeout from sys and sync each other
         UdpSocket::new(FromRawSocket::from_raw_socket(s))
             .unwrap_or_else(|e| panic!("from_raw_socket for UdpSocket, err = {e:?}"))
     }

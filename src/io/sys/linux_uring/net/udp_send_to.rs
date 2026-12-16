@@ -54,7 +54,7 @@ impl<'a> UdpSendTo<'a> {
         })
     }
 
-    pub fn done(&mut self) -> io::Result<usize> {
+    pub fn done(self) -> io::Result<usize> {
         co_io_result(&self.event_data, self.is_coroutine)
     }
 }

@@ -8,14 +8,14 @@ use super::super::{add_socket, co_io_result, IoData};
 #[cfg(feature = "io_cancel")]
 use crate::coroutine_impl::co_cancel_data;
 use crate::coroutine_impl::{is_coroutine, CoroutineImpl, EventSource};
-use crate::io::{CoIo, OptionCell};
+use crate::io::CoIo;
 use crate::os::unix::net::UnixStream;
 use crate::yield_now::yield_with_io;
 use socket2::{Domain, SockAddr, Socket, Type};
 
 pub struct UnixStreamConnect {
-    io_data: OptionCell<IoData>,
-    stream: OptionCell<Socket>,
+    io_data: IoData,
+    stream: Socket,
     path: SockAddr,
     is_connected: bool,
     pub(crate) is_coroutine: bool,
@@ -28,8 +28,8 @@ impl UnixStreamConnect {
         // before yield we must set the socket to nonblocking mode and register to selector
         socket.set_nonblocking(true)?;
         add_socket(&socket).map(|io| UnixStreamConnect {
-            io_data: OptionCell::new(io),
-            stream: OptionCell::new(socket),
+            io_data: io,
+            stream: socket,
             path,
             is_connected: false,
             is_coroutine: is_coroutine(),
@@ -51,15 +51,14 @@ impl UnixStreamConnect {
         }
     }
 
-    pub fn done(&mut self) -> io::Result<UnixStream> {
-        fn convert_to_stream(s: &mut UnixStreamConnect) -> UnixStream {
-            let stream = s.stream.take().into();
-            UnixStream::from_coio(CoIo::from_raw(stream, s.io_data.take()))
-        }
+    fn into_stream(self) -> UnixStream {
+        UnixStream::from_coio(CoIo::from_raw(self.stream.into(), self.io_data))
+    }
 
+    pub fn done(self) -> io::Result<UnixStream> {
         // first check if it's already connected
         if self.is_connected {
-            return Ok(convert_to_stream(self));
+            return Ok(self.into_stream());
         }
 
         loop {
@@ -69,11 +68,11 @@ impl UnixStreamConnect {
             self.io_data.io_flag.store(0, Ordering::Relaxed);
 
             match self.stream.connect(&self.path) {
-                Ok(_) => return Ok(convert_to_stream(self)),
+                Ok(_) => return Ok(self.into_stream()),
                 Err(ref e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
                 Err(ref e) if e.raw_os_error() == Some(libc::EALREADY) => {}
                 Err(ref e) if e.raw_os_error() == Some(libc::EISCONN) => {
-                    return Ok(convert_to_stream(self));
+                    return Ok(self.into_stream());
                 }
                 Err(e) => return Err(e),
             }
@@ -83,7 +82,7 @@ impl UnixStreamConnect {
             }
 
             // the result is still EINPROGRESS, need to try again
-            yield_with_io(self, self.is_coroutine);
+            yield_with_io(&self, self.is_coroutine);
         }
     }
 }

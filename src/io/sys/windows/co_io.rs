@@ -121,7 +121,7 @@ impl<T: AsRawHandle> CoIo<T> {
 impl<T: AsRawHandle + Read> Read for CoIo<T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.io.reset();
-        let mut reader = PipeRead::new(
+        let reader = PipeRead::new(
             self,
             buf,
             #[cfg(feature = "io_timeout")]
@@ -135,7 +135,7 @@ impl<T: AsRawHandle + Read> Read for CoIo<T> {
 impl<T: AsRawHandle + Write> Write for CoIo<T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.io.reset();
-        let mut writer = PipeWrite::new(
+        let writer = PipeWrite::new(
             self,
             buf,
             #[cfg(feature = "io_timeout")]

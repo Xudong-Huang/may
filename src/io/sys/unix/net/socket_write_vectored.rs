@@ -36,16 +36,17 @@ impl<'a> SocketWriteVectored<'a> {
         }
     }
 
-    pub fn done(&mut self) -> io::Result<usize> {
+    pub fn done(self) -> io::Result<usize> {
         use std::io::Write;
 
+        let mut socket = self.socket;
         loop {
             co_io_result(self.is_coroutine)?;
 
             // clear the io_flag
             self.io_data.io_flag.store(0, Ordering::Relaxed);
 
-            match self.socket.write_vectored(self.bufs) {
+            match socket.write_vectored(self.bufs) {
                 Ok(n) => return Ok(n),
                 Err(e) => {
                     let raw_err = e.raw_os_error();
@@ -62,7 +63,7 @@ impl<'a> SocketWriteVectored<'a> {
             }
 
             // the result is still WouldBlock, need to try again
-            yield_with_io(self, self.is_coroutine);
+            yield_with_io(&self, self.is_coroutine);
         }
     }
 }

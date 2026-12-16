@@ -35,7 +35,7 @@ impl<'a> SocketRead<'a> {
         }
     }
 
-    pub fn done(&mut self) -> io::Result<usize> {
+    pub fn done(self) -> io::Result<usize> {
         let fd = unsafe { BorrowedFd::borrow_raw(self.io_data.fd) };
         loop {
             co_io_result(self.is_coroutine)?;
@@ -60,7 +60,7 @@ impl<'a> SocketRead<'a> {
             }
 
             // the result is still WouldBlock, need to try again
-            yield_with_io(self, self.is_coroutine);
+            yield_with_io(&self, self.is_coroutine);
         }
     }
 }

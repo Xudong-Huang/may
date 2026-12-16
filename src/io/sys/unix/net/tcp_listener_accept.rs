@@ -25,7 +25,7 @@ impl<'a> TcpListenerAccept<'a> {
         })
     }
 
-    pub fn done(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
+    pub fn done(self) -> io::Result<(TcpStream, SocketAddr)> {
         loop {
             co_io_result(self.is_coroutine)?;
 
@@ -53,7 +53,7 @@ impl<'a> TcpListenerAccept<'a> {
             }
 
             // the result is still WouldBlock, need to try again
-            yield_with_io(self, self.is_coroutine);
+            yield_with_io(&self, self.is_coroutine);
         }
     }
 }

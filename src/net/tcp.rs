@@ -70,14 +70,9 @@ impl TcpStream {
             None,
         )?;
 
-        #[cfg(unix)]
-        {
-            if c.check_connected()? {
-                return c.done();
-            }
+        if !c.check_connected()? {
+            yield_with_io(&c, c.is_coroutine);
         }
-
-        yield_with_io(&c, c.is_coroutine);
         c.done()
     }
 
@@ -85,14 +80,9 @@ impl TcpStream {
     pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
         let mut c = net_impl::TcpStreamConnect::new(addr, Some(timeout))?;
 
-        #[cfg(unix)]
-        {
-            if c.check_connected()? {
-                return c.done();
-            }
+        if !c.check_connected()? {
+            yield_with_io(&c, c.is_coroutine);
         }
-
-        yield_with_io(&c, c.is_coroutine);
         c.done()
     }
 
@@ -211,7 +201,7 @@ impl TcpStream {
             }
         }
 
-        let mut reader = net_impl::SocketPeek::new(
+        let reader = net_impl::SocketPeek::new(
             self,
             buf,
             #[cfg(feature = "io_timeout")]
@@ -243,7 +233,7 @@ impl Read for TcpStream {
             }
         }
 
-        let mut reader = net_impl::SocketRead::new(
+        let reader = net_impl::SocketRead::new(
             self,
             buf,
             #[cfg(feature = "io_timeout")]
@@ -274,7 +264,7 @@ impl Write for TcpStream {
             }
         }
 
-        let mut writer = net_impl::SocketWrite::new(
+        let writer = net_impl::SocketWrite::new(
             self,
             buf,
             #[cfg(feature = "io_timeout")]
@@ -304,7 +294,7 @@ impl Write for TcpStream {
             }
         }
 
-        let mut writer = net_impl::SocketWriteVectored::new(
+        let writer = net_impl::SocketWriteVectored::new(
             self,
             &self.sys,
             bufs,
@@ -419,7 +409,7 @@ impl TcpListener {
             }
         }
 
-        let mut a = net_impl::TcpListenerAccept::new(self)?;
+        let a = net_impl::TcpListenerAccept::new(self)?;
         yield_with_io(&a, a.is_coroutine);
         a.done()
     }
@@ -452,8 +442,6 @@ impl TcpListener {
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
         self.sys.take_error()
     }
-
-    // TODO: add all std functions
 }
 
 #[cfg(unix)]
@@ -567,8 +555,6 @@ impl AsRawSocket for TcpStream {
 #[cfg(windows)]
 impl FromRawSocket for TcpStream {
     unsafe fn from_raw_socket(s: RawSocket) -> TcpStream {
-        // TODO: set the time out info here
-        // need to set the read/write timeout from sys and sync each other
         TcpStream::new(FromRawSocket::from_raw_socket(s))
             .unwrap_or_else(|e| panic!("from_raw_socket for TcpStream, err = {e:?}"))
     }

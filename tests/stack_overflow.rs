@@ -7,7 +7,9 @@
 //!
 //! The overflow happens in a child process: this test binary run again with
 //! `MAY_TEST_STACK_OVERFLOW_CHILD` set.
-#![cfg(unix)]
+
+// TODO: remove once generator 0.8.16 released, it fixes the stack overflow detection issue
+// #![cfg(unix)]
 
 use std::process::Command;
 

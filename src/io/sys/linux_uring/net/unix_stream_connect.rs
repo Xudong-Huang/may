@@ -15,15 +15,14 @@ use crate::coroutine_impl::co_cancel_data;
 use crate::coroutine_impl::{is_coroutine, CoroutineImpl, EventSource};
 #[cfg(feature = "io_cancel")]
 use crate::io::sys::cancel::CancelIoData;
-use crate::io::OptionCell;
 use crate::os::unix::net::UnixStream;
 use crate::scheduler::get_scheduler;
 use crate::sync::delay_drop::DelayDrop;
 
 pub struct UnixStreamConnect {
     event_data: Arc<EventData>,
-    io_data: OptionCell<IoData>,
-    stream: OptionCell<Socket>,
+    io_data: IoData,
+    stream: Socket,
     addr: SockAddr,
     can_drop: DelayDrop,
     pub(crate) is_coroutine: bool,
@@ -39,8 +38,8 @@ impl UnixStreamConnect {
 
         Ok(UnixStreamConnect {
             event_data,
-            io_data: OptionCell::new(io),
-            stream: OptionCell::new(socket),
+            io_data: io,
+            stream: socket,
             addr,
             can_drop: DelayDrop::new(),
             is_coroutine: is_coroutine(),
@@ -54,12 +53,12 @@ impl UnixStreamConnect {
         Ok(false)
     }
 
-    pub fn done(&mut self) -> io::Result<UnixStream> {
+    pub fn done(self) -> io::Result<UnixStream> {
         co_io_result(&self.event_data, self.is_coroutine)?;
-        let stream: std::os::unix::net::UnixStream = self.stream.take().into();
+        let stream: std::os::unix::net::UnixStream = self.stream.into();
         Ok(UnixStream::from_coio(crate::io::CoIo::from_raw(
             stream,
-            self.io_data.take(),
+            self.io_data,
         )))
     }
 }

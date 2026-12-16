@@ -10,7 +10,6 @@ use crate::coroutine_impl::co_cancel_data;
 use crate::coroutine_impl::{is_coroutine, CoroutineImpl, EventSource};
 #[cfg(feature = "io_cancel")]
 use crate::io::cancel::CancelIoData;
-use crate::io::OptionCell;
 use crate::net::{TcpListener, TcpStream};
 use crate::scheduler::get_scheduler;
 use crate::sync::delay_drop::DelayDrop;
@@ -19,7 +18,7 @@ use windows_sys::Win32::Foundation::*;
 pub struct TcpListenerAccept<'a> {
     io_data: Arc<EventData>,
     socket: &'a ::std::net::TcpListener,
-    ret: OptionCell<::std::net::TcpStream>,
+    ret: ::std::net::TcpStream,
     addr: AcceptAddrsBuf,
     can_drop: DelayDrop,
     pub(crate) is_coroutine: bool,
@@ -39,17 +38,17 @@ impl<'a> TcpListenerAccept<'a> {
         Ok(TcpListenerAccept {
             io_data: Arc::new(EventData::new(socket.as_raw_socket() as HANDLE)),
             socket: socket.inner(),
-            ret: OptionCell::new(stream),
+            ret: stream,
             addr: AcceptAddrsBuf::new(),
             can_drop: DelayDrop::new(),
             is_coroutine: is_coroutine(),
         })
     }
 
-    pub fn done(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
+    pub fn done(self) -> io::Result<(TcpStream, SocketAddr)> {
         co_io_result(&self.io_data, self.is_coroutine)?;
         let socket = &self.socket;
-        let ss = self.ret.take();
+        let ss = self.ret;
         let s = accept_complete(socket.as_raw_socket(), &ss).and_then(|_| {
             ss.set_nonblocking(true)?;
             add_socket(&ss).map(|io| TcpStream::from_stream(ss, io))

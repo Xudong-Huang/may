@@ -8,14 +8,13 @@ use super::super::{add_socket, co_io_result, IoData};
 #[cfg(feature = "io_cancel")]
 use crate::coroutine_impl::co_cancel_data;
 use crate::coroutine_impl::{is_coroutine, CoroutineImpl, EventSource};
-use crate::io::OptionCell;
 use crate::net::TcpStream;
 use crate::yield_now::yield_with_io;
 use socket2::Socket;
 
 pub struct TcpStreamConnect {
-    io_data: OptionCell<IoData>,
-    stream: OptionCell<Socket>,
+    io_data: IoData,
+    stream: Socket,
     #[cfg(feature = "io_timeout")]
     timeout: Option<Duration>,
     addr: SocketAddr,
@@ -49,8 +48,8 @@ impl TcpStreamConnect {
                 stream.set_nonblocking(true)?;
 
                 add_socket(&stream).map(|io| TcpStreamConnect {
-                    io_data: OptionCell::new(io),
-                    stream: OptionCell::new(stream),
+                    io_data: io,
+                    stream,
                     #[cfg(feature = "io_timeout")]
                     timeout,
                     addr,
@@ -75,15 +74,14 @@ impl TcpStreamConnect {
         }
     }
 
-    pub fn done(&mut self) -> io::Result<TcpStream> {
-        fn convert_to_stream(s: &mut TcpStreamConnect) -> TcpStream {
-            let stream = s.stream.take().into();
-            TcpStream::from_stream(stream, s.io_data.take())
-        }
+    fn into_stream(self) -> TcpStream {
+        TcpStream::from_stream(self.stream.into(), self.io_data)
+    }
 
+    pub fn done(self) -> io::Result<TcpStream> {
         // first check if it's already connected
         if self.is_connected {
-            return Ok(convert_to_stream(self));
+            return Ok(self.into_stream());
         }
 
         loop {
@@ -93,11 +91,11 @@ impl TcpStreamConnect {
             self.io_data.io_flag.store(0, Ordering::Relaxed);
 
             match self.stream.connect(&self.addr.into()) {
-                Ok(_) => return Ok(convert_to_stream(self)),
+                Ok(_) => return Ok(self.into_stream()),
                 Err(ref e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
                 Err(ref e) if e.raw_os_error() == Some(libc::EALREADY) => {}
                 Err(ref e) if e.raw_os_error() == Some(libc::EISCONN) => {
-                    return Ok(convert_to_stream(self));
+                    return Ok(self.into_stream());
                 }
                 Err(e) => return Err(e),
             }
@@ -107,7 +105,7 @@ impl TcpStreamConnect {
             }
 
             // the result is still EINPROGRESS, need to try again
-            yield_with_io(self, self.is_coroutine);
+            yield_with_io(&self, self.is_coroutine);
         }
     }
 }
