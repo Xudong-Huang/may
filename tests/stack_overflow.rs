@@ -9,7 +9,7 @@
 //! `MAY_TEST_STACK_OVERFLOW_CHILD` set.
 
 // TODO: remove once generator 0.8.16 released, it fixes the stack overflow detection issue
-// #![cfg(unix)]
+#![cfg(unix)]
 
 use std::process::Command;
 
