@@ -14,8 +14,6 @@ categories = ["concurrency"]
 build = "build.rs"
 exclude = [
     ".gitignore",
-    ".travis.yml",
-    "appveyor.yml",
     "benches/**/*",
     "docs/**/*",
 ]
@@ -24,10 +22,6 @@ exclude = [
 # Document the Linux io_uring backend as well; it is opt-in for builds but its
 # API (e.g. Config::set_io_uring_ring_entries) should appear on docs.rs.
 features = ["io_uring"]
-
-[badges]
-travis-ci = { repository = "Xudong-Huang/may" }
-appveyor = { repository = "Xudong-Huang/may", service = "github" }
 
 [dependencies]
 log = "0.4"
