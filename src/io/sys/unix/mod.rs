@@ -191,7 +191,7 @@ impl EventData {
     }
 }
 
-// each file associated data
+/// Per-object io data for the readiness-based Unix selector backend.
 pub struct IoData {
     event_data: Arc<EventData>,
     // whether the fd has been successfully added to the selector
@@ -199,6 +199,7 @@ pub struct IoData {
 }
 
 impl IoData {
+    /// Creates io data for the file descriptor behind `t`.
     pub fn new<T: AsRawFd + ?Sized>(t: &T) -> Self {
         let fd = t.as_raw_fd();
         let event_data = Arc::new(EventData::new(fd));
@@ -297,7 +298,7 @@ impl IoData {
         (event_data, wait)
     }
 
-    // clear the io flag
+    /// Clears the pending io readiness flags and returns their previous value.
     #[inline]
     pub fn reset(&self) -> usize {
         self.event_data.io_flag.swap(0, Ordering::AcqRel)

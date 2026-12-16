@@ -57,7 +57,12 @@ impl Condvar {
         }
     }
 
-    // return false if timeout happened
+    /// Blocks the current thread or coroutine until notified or until `dur`
+    /// elapses, without poison or cancellation unwinding handling.
+    ///
+    /// The mutex is unlocked before waiting and re-locked before returning.
+    /// Returns `Err(ParkError::Timeout)` if `dur` expires, and
+    /// `Err(ParkError::Canceled)` if the wait is canceled.
     pub fn wait_impl<T>(&self, lock: &Mutex<T>, dur: Option<Duration>) -> Result<(), ParkError> {
         // enqueue the blocker
         let cur = SyncBlocker::current();

@@ -18,6 +18,12 @@ use crate::yield_now::yield_with_io;
 //
 //
 
+/// A TCP stream between a local and a remote socket, usable from coroutines.
+///
+/// I/O on a stream suspends only the calling coroutine while it waits for the
+/// socket to become ready. As with other may io objects, a stream belongs to
+/// one coroutine: do not share it across threads or coroutines for concurrent
+/// waits.
 #[derive(Debug)]
 pub struct TcpStream {
     _io: io_impl::IoData,
@@ -45,11 +51,13 @@ impl TcpStream {
         })
     }
 
+    /// Returns a reference to the underlying standard library stream.
     #[inline]
     pub fn inner(&self) -> &net::TcpStream {
         &self.sys
     }
 
+    /// Returns a mutable reference to the underlying standard library stream.
     #[inline]
     pub fn inner_mut(&mut self) -> &mut net::TcpStream {
         &mut self.sys
@@ -76,6 +84,11 @@ impl TcpStream {
         c.done()
     }
 
+    /// Connect to a remote address, timing out if the connection is not
+    /// established within `timeout`.
+    ///
+    /// Unlike [`connect`](Self::connect), the address is already resolved, so
+    /// no name lookup runs in the calling context.
     #[cfg(feature = "io_timeout")]
     pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
         let mut c = net_impl::TcpStreamConnect::new(addr, Some(timeout))?;
@@ -86,14 +99,20 @@ impl TcpStream {
         c.done()
     }
 
+    /// Returns the remote address this stream is connected to.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.sys.peer_addr()
     }
 
+    /// Returns the local address this stream is bound to.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.sys.local_addr()
     }
 
+    /// Creates a new independently owned handle to the underlying socket.
+    ///
+    /// Both handles read and write the same connection, and options set on one
+    /// are propagated to the other.
     #[cfg(not(windows))]
     pub fn try_clone(&self) -> io::Result<TcpStream> {
         let s = self.sys.try_clone().and_then(TcpStream::new)?;
@@ -104,9 +123,13 @@ impl TcpStream {
         Ok(s)
     }
 
-    // windows doesn't support add dup handler to IOCP
+    /// Creates a new independently owned handle to the underlying socket.
+    ///
+    /// Both handles read and write the same connection, and options set on one
+    /// are propagated to the other.
     #[cfg(windows)]
     pub fn try_clone(&self) -> io::Result<TcpStream> {
+        // windows doesn't support add dup handler to IOCP
         let s = self.sys.try_clone()?;
         s.set_nonblocking(true)?;
         // ignore the result here
@@ -122,18 +145,26 @@ impl TcpStream {
         })
     }
 
+    /// Shuts down the read, write, or both halves of this connection.
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         self.sys.shutdown(how)
     }
 
+    /// Sets the `TCP_NODELAY` option for this stream.
     pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
         self.sys.set_nodelay(nodelay)
     }
 
+    /// Returns the value of the `SO_ERROR` option, clearing it.
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
         self.sys.take_error()
     }
 
+    /// Sets the read timeout for this stream.
+    ///
+    /// If `dur` is `None`, reads block indefinitely. It is an error to pass a
+    /// zero `Duration`. When a read times out, it fails with a `TimedOut` io
+    /// error.
     #[cfg(feature = "io_timeout")]
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.sys.set_read_timeout(dur)?;
@@ -141,6 +172,11 @@ impl TcpStream {
         Ok(())
     }
 
+    /// Sets the write timeout for this stream.
+    ///
+    /// If `dur` is `None`, writes block indefinitely. It is an error to pass a
+    /// zero `Duration`. When a write times out, it fails with a `TimedOut` io
+    /// error.
     #[cfg(feature = "io_timeout")]
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.sys.set_write_timeout(dur)?;
@@ -148,20 +184,24 @@ impl TcpStream {
         Ok(())
     }
 
+    /// Returns the read timeout of this stream.
     #[cfg(feature = "io_timeout")]
     pub fn read_timeout(&self) -> io::Result<Option<Duration>> {
         Ok(self.read_timeout.get())
     }
 
+    /// Returns the write timeout of this stream.
     #[cfg(feature = "io_timeout")]
     pub fn write_timeout(&self) -> io::Result<Option<Duration>> {
         Ok(self.write_timeout.get())
     }
 
+    /// Sets the time-to-live value for IP packets sent on this stream.
     pub fn set_ttl(&self, ttl: u32) -> io::Result<()> {
         self.sys.set_ttl(ttl)
     }
 
+    /// Returns the time-to-live value for IP packets sent on this stream.
     pub fn ttl(&self) -> io::Result<u32> {
         self.sys.ttl()
     }
@@ -341,6 +381,11 @@ impl io_impl::AsIoData for TcpStream {
 //
 //
 
+/// A TCP socket server, listening for connections, usable from coroutines.
+///
+/// Accepting a connection suspends only the calling coroutine while it waits
+/// for one to arrive. As with other may io objects, only one coroutine should
+/// wait on a listener at a time.
 #[derive(Debug)]
 pub struct TcpListener {
     _io: io_impl::IoData,
@@ -357,11 +402,17 @@ impl TcpListener {
         io_impl::add_socket(&s).map(|io| TcpListener { _io: io, sys: s })
     }
 
+    /// Returns a reference to the underlying standard library listener.
     #[inline]
     pub fn inner(&self) -> &net::TcpListener {
         &self.sys
     }
 
+    /// Binds a new listener to the first resolved address for `addr` and
+    /// starts listening.
+    ///
+    /// Address resolution happens in the calling context. `SO_REUSEADDR` is
+    /// enabled on all platforms and `SO_REUSEPORT` on Unix.
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener> {
         use socket2::{Domain, Socket, Type};
         let mut addrs = addr.to_socket_addrs()?;
@@ -414,22 +465,34 @@ impl TcpListener {
         a.done()
     }
 
+    /// Returns an iterator over incoming connections to this listener.
+    ///
+    /// The iterator will never return `None`.
     pub fn incoming(&self) -> Incoming<'_> {
         Incoming { listener: self }
     }
 
+    /// Returns the local address this listener is bound to.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.sys.local_addr()
     }
 
+    /// Creates a new independently owned handle to the underlying socket.
+    ///
+    /// Both handles refer to the same listener and can be used to accept
+    /// incoming connections; options set on one affect the other.
     #[cfg(not(windows))]
     pub fn try_clone(&self) -> io::Result<TcpListener> {
         self.sys.try_clone().and_then(TcpListener::new)
     }
 
-    // windows doesn't support add dup handler to IOCP
+    /// Creates a new independently owned handle to the underlying socket.
+    ///
+    /// Both handles refer to the same listener and can be used to accept
+    /// incoming connections; options set on one affect the other.
     #[cfg(windows)]
     pub fn try_clone(&self) -> io::Result<TcpListener> {
+        // windows doesn't support add dup handler to IOCP
         let s = self.sys.try_clone()?;
         s.set_nonblocking(true)?;
         io_impl::add_socket(&s).ok();
@@ -439,6 +502,7 @@ impl TcpListener {
         })
     }
 
+    /// Returns the value of the `SO_ERROR` option, clearing it.
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
         self.sys.take_error()
     }
@@ -455,6 +519,9 @@ impl io_impl::AsIoData for TcpListener {
 //
 //
 
+/// An iterator over incoming connections to a [`TcpListener`].
+///
+/// It will never return `None`.
 pub struct Incoming<'a> {
     listener: &'a TcpListener,
 }

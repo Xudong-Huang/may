@@ -31,17 +31,20 @@ use crate::yield_now::get_co_para;
 
 pub(crate) use self::iocp::{EventData, Selector, SysEvent};
 
-// each file associated data, windows already have OVERLAPPED
-// fake windows interface
+/// Per-object io data for the Windows IOCP backend.
+///
+/// Windows tracks each io operation through its own completion packet, so
+/// this type carries no per-object state.
 pub struct IoData;
 
 impl IoData {
+    /// Creates io data for `t`; the argument is unused on this backend.
     pub fn new<T>(t: T) -> Self {
         drop(t); // unused
         IoData
     }
 
-    // clear the io flag
+    /// Clears the pending io flag; a no-op on this backend.
     pub fn reset(&self) {}
 }
 

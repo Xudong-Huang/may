@@ -13,9 +13,12 @@ use crate::sync::{AtomicOption, WaitCo};
 use crate::timeout_list::TimeoutHandle;
 use crate::yield_now::{get_co_para, yield_with};
 
+/// The reason a park operation ended without being unparked normally.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum ParkError {
+    /// The coroutine was canceled while waiting.
     Canceled,
+    /// The wait timed out.
     Timeout,
 }
 

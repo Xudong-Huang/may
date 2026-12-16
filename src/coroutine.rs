@@ -1,3 +1,9 @@
+//! Coroutine creation, scheduling, and control.
+//!
+//! This module re-exports the main coroutine APIs: [`spawn`], [`Builder`],
+//! [`scope`], [`yield_now`], [`sleep`], parking helpers, and the
+//! [`JoinHandle`] returned by spawned coroutines.
+
 // re-export coroutine interface
 pub use crate::cancel::trigger_cancel_panic;
 pub use crate::coroutine_impl::{

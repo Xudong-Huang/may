@@ -74,6 +74,11 @@ pub fn get_co_para() -> Option<EventResult> {
     co_get_yield::<EventResult>()
 }
 
+/// Yield execution to the scheduler.
+///
+/// When called from a coroutine, yields the current coroutine so other ready
+/// coroutines on the same worker can run. When called from a normal OS thread,
+/// falls back to [`std::thread::yield_now`].
 #[inline]
 pub fn yield_now() {
     if unlikely(!is_coroutine()) {

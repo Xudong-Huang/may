@@ -275,11 +275,13 @@ impl UnixStream {
         self.0.inner().shutdown(how)
     }
 
+    /// Returns a reference to the underlying standard library stream.
     #[inline]
     pub fn inner(&self) -> &net::UnixStream {
         self.0.inner()
     }
 
+    /// Returns a mutable reference to the underlying standard library stream.
     #[inline]
     pub fn inner_mut(&mut self) -> &mut net::UnixStream {
         self.0.inner_mut()

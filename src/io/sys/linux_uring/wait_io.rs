@@ -76,6 +76,11 @@ pub struct WaitIoWaker {
 }
 
 impl WaitIoWaker {
+    /// Wakes the coroutine blocked in [`WaitIo::wait_io`] on the associated
+    /// io object, if any.
+    ///
+    /// The wake is never lost: if the coroutine has not submitted its poll
+    /// yet, the wake is recorded and delivered when it does.
     pub fn wakeup(&self) {
         // Sticky wake for a wait that has not submitted its poll yet.
         self.state.set_wake_pending();

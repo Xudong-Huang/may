@@ -43,5 +43,6 @@ pub use split_io::{SplitIo, SplitReader, SplitWriter};
 /// kept, so the library detects a concurrent wait and fails the earlier waiter
 /// with an io error.
 pub trait AsIoData {
+    /// Returns the coroutine io data owned by this object.
     fn as_io_data(&self) -> &IoData;
 }

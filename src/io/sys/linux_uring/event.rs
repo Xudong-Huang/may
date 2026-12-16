@@ -249,6 +249,7 @@ pub struct IoData {
 }
 
 impl IoData {
+    /// Creates io data for the file descriptor behind `t`.
     pub fn new<T: AsRawFd + ?Sized>(t: &T) -> IoData {
         IoData {
             fd: t.as_raw_fd(),

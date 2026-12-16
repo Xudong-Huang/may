@@ -9,6 +9,12 @@ use crate::io::net as net_impl;
 use crate::sync::atomic_dur::AtomicDuration;
 use crate::yield_now::yield_with_io;
 
+/// A UDP socket, usable from coroutines and OS threads.
+///
+/// Sending and receiving suspend only the calling coroutine while they wait
+/// for the socket. As with other may io objects, a socket belongs to one
+/// coroutine: do not share it across threads or coroutines for concurrent
+/// waits.
 #[derive(Debug)]
 pub struct UdpSocket {
     _io: io_impl::IoData,
@@ -36,24 +42,40 @@ impl UdpSocket {
         })
     }
 
+    /// Returns a reference to the underlying standard library socket.
     pub fn inner(&self) -> &net::UdpSocket {
         &self.sys
     }
 
+    /// Binds a new UDP socket to `addr`.
+    ///
+    /// Address resolution happens in the calling context.
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<UdpSocket> {
         net::UdpSocket::bind(addr).and_then(UdpSocket::new)
     }
 
+    /// Connects this socket to `addr`, setting the default peer for [`send`]
+    /// and [`recv`].
+    ///
+    /// This is a nonblocking operation that only sets the peer address.
+    ///
+    /// [`send`]: Self::send
+    /// [`recv`]: Self::recv
     pub fn connect<A: ToSocketAddrs>(&self, addr: A) -> io::Result<()> {
         // for udp connect it's a nonblocking operation
         // so we just use the system call
         self.sys.connect(addr)
     }
 
+    /// Returns the local address this socket is bound to.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.sys.local_addr()
     }
 
+    /// Creates a new independently owned handle to the underlying socket.
+    ///
+    /// Both handles refer to the same socket, and options set on one are
+    /// propagated to the other.
     #[cfg(not(windows))]
     pub fn try_clone(&self) -> io::Result<UdpSocket> {
         let s = self.sys.try_clone().and_then(UdpSocket::new)?;
@@ -64,9 +86,13 @@ impl UdpSocket {
         Ok(s)
     }
 
-    // windows doesn't support add dup handler to IOCP
+    /// Creates a new independently owned handle to the underlying socket.
+    ///
+    /// Both handles refer to the same socket, and options set on one are
+    /// propagated to the other.
     #[cfg(windows)]
     pub fn try_clone(&self) -> io::Result<UdpSocket> {
+        // windows doesn't support add dup handler to IOCP
         let s = self.sys.try_clone()?;
         s.set_nonblocking(true)?;
         io_impl::add_socket(&s).ok();
@@ -80,6 +106,10 @@ impl UdpSocket {
         })
     }
 
+    /// Send a datagram on the socket to `addr`, blocking the current
+    /// coroutine until the data is written.
+    ///
+    /// On success, returns the number of bytes written.
     pub fn send_to<A: ToSocketAddrs>(&self, buf: &[u8], addr: A) -> io::Result<usize> {
         #[cfg(unix)]
         {
@@ -133,6 +163,11 @@ impl UdpSocket {
         reader.done()
     }
 
+    /// Send a datagram on the socket to its connected peer, blocking the
+    /// current coroutine until the data is written.
+    ///
+    /// Returns an error if the socket is not connected. On success, returns
+    /// the number of bytes written.
     pub fn send(&self, buf: &[u8]) -> io::Result<usize> {
         #[cfg(unix)]
         {
@@ -162,6 +197,12 @@ impl UdpSocket {
         writer.done()
     }
 
+    /// Receive a datagram on the socket, blocking the current coroutine until
+    /// one arrives.
+    ///
+    /// On success, returns the number of bytes read. Only one coroutine may
+    /// wait on this socket at a time: do not share it across threads or
+    /// coroutines.
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         #[cfg(unix)]
         {
@@ -191,6 +232,12 @@ impl UdpSocket {
         reader.done()
     }
 
+    /// Sets the read timeout for this socket.
+    ///
+    /// The timeout applies to [`recv`](Self::recv) and
+    /// [`recv_from`](Self::recv_from). If `dur` is `None`, reads block
+    /// indefinitely. It is an error to pass a zero `Duration`. When a read
+    /// times out, it fails with a `TimedOut` io error.
     #[cfg(feature = "io_timeout")]
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.sys.set_read_timeout(dur)?;
@@ -198,6 +245,12 @@ impl UdpSocket {
         Ok(())
     }
 
+    /// Sets the write timeout for this socket.
+    ///
+    /// The timeout applies to [`send`](Self::send) and
+    /// [`send_to`](Self::send_to). If `dur` is `None`, writes block
+    /// indefinitely. It is an error to pass a zero `Duration`. When a write
+    /// times out, it fails with a `TimedOut` io error.
     #[cfg(feature = "io_timeout")]
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.sys.set_write_timeout(dur)?;
@@ -205,72 +258,89 @@ impl UdpSocket {
         Ok(())
     }
 
+    /// Returns the read timeout of this socket.
     #[cfg(feature = "io_timeout")]
     pub fn read_timeout(&self) -> io::Result<Option<Duration>> {
         Ok(self.read_timeout.get())
     }
 
+    /// Returns the write timeout of this socket.
     #[cfg(feature = "io_timeout")]
     pub fn write_timeout(&self) -> io::Result<Option<Duration>> {
         Ok(self.write_timeout.get())
     }
 
+    /// Returns whether broadcast mode is enabled.
     pub fn broadcast(&self) -> io::Result<bool> {
         self.sys.broadcast()
     }
 
+    /// Sets the `SO_BROADCAST` option, enabling or disabling broadcast mode.
     pub fn set_broadcast(&self, on: bool) -> io::Result<()> {
         self.sys.set_broadcast(on)
     }
 
+    /// Returns whether multicast loopback is enabled for IPv4.
     pub fn multicast_loop_v4(&self) -> io::Result<bool> {
         self.sys.multicast_loop_v4()
     }
 
+    /// Sets whether multicast loopback is enabled for IPv4.
     pub fn set_multicast_loop_v4(&self, on: bool) -> io::Result<()> {
         self.sys.set_multicast_loop_v4(on)
     }
 
+    /// Returns the time-to-live for IPv4 multicast packets.
     pub fn multicast_ttl_v4(&self) -> io::Result<u32> {
         self.sys.multicast_ttl_v4()
     }
 
+    /// Sets the time-to-live for IPv4 multicast packets.
     pub fn set_multicast_ttl_v4(&self, ttl: u32) -> io::Result<()> {
         self.sys.set_multicast_ttl_v4(ttl)
     }
 
+    /// Returns whether multicast loopback is enabled for IPv6.
     pub fn multicast_loop_v6(&self) -> io::Result<bool> {
         self.sys.multicast_loop_v6()
     }
 
+    /// Sets whether multicast loopback is enabled for IPv6.
     pub fn set_multicast_loop_v6(&self, on: bool) -> io::Result<()> {
         self.sys.set_multicast_loop_v6(on)
     }
 
+    /// Returns the time-to-live value for IP packets sent on this socket.
     pub fn ttl(&self) -> io::Result<u32> {
         self.sys.ttl()
     }
 
+    /// Sets the time-to-live value for IP packets sent on this socket.
     pub fn set_ttl(&self, ttl: u32) -> io::Result<()> {
         self.sys.set_ttl(ttl)
     }
 
+    /// Joins an IPv4 multicast group on the given interface.
     pub fn join_multicast_v4(&self, multiaddr: &Ipv4Addr, interface: &Ipv4Addr) -> io::Result<()> {
         self.sys.join_multicast_v4(multiaddr, interface)
     }
 
+    /// Joins an IPv6 multicast group on the given interface.
     pub fn join_multicast_v6(&self, multiaddr: &Ipv6Addr, interface: u32) -> io::Result<()> {
         self.sys.join_multicast_v6(multiaddr, interface)
     }
 
+    /// Leaves an IPv4 multicast group on the given interface.
     pub fn leave_multicast_v4(&self, multiaddr: &Ipv4Addr, interface: &Ipv4Addr) -> io::Result<()> {
         self.sys.leave_multicast_v4(multiaddr, interface)
     }
 
+    /// Leaves an IPv6 multicast group on the given interface.
     pub fn leave_multicast_v6(&self, multiaddr: &Ipv6Addr, interface: u32) -> io::Result<()> {
         self.sys.leave_multicast_v6(multiaddr, interface)
     }
 
+    /// Returns the value of the `SO_ERROR` option, clearing it.
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
         self.sys.take_error()
     }

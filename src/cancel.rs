@@ -77,11 +77,15 @@ impl Drop for CancelUnwindGuard {
     }
 }
 
-// the cancel is implemented by triggering a Cancel panic
-// if drop is called due to a Cancel panic, it's not safe
-// to call Any coroutine API in the drop any more because
-// it would trigger another Cancel panic so here we check
-// the thread panicking status
+/// Trigger the panic used to cancel the current coroutine.
+///
+/// This unwinds the calling coroutine with the internal cancellation
+/// payload and is normally invoked by the cancellation machinery rather than
+/// by user code.
+///
+/// # Panics
+///
+/// Always panics.
 #[cold]
 #[inline]
 pub fn trigger_cancel_panic() -> ! {

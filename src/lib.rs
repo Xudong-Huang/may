@@ -25,7 +25,7 @@
 //! [generator]: https://github.com/Xudong-Huang/generator-rs
 //! [cls]: https://github.com/Xudong-Huang/may/blob/master/docs/CLS_instead_of_TLS.md
 
-// #![deny(missing_docs)]
+#![deny(missing_docs)]
 
 #[macro_use]
 extern crate log;

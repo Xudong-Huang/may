@@ -7,6 +7,9 @@ use std::os::fd::{AsRawFd, RawFd};
 
 use super::AsIoData;
 
+/// The read half of an io object produced by [`SplitIo::split`].
+///
+/// Implements [`std::io::Read`] when the underlying type does.
 pub struct SplitReader<T> {
     inner: T,
 }
@@ -16,15 +19,20 @@ impl<T> SplitReader<T> {
         SplitReader { inner: io }
     }
 
+    /// Returns a shared reference to the underlying io object.
     pub fn inner(&self) -> &T {
         &self.inner
     }
 
+    /// Returns a mutable reference to the underlying io object.
     pub fn inner_mut(&mut self) -> &mut T {
         &mut self.inner
     }
 }
 
+/// The write half of an io object produced by [`SplitIo::split`].
+///
+/// Implements [`std::io::Write`] when the underlying type does.
 pub struct SplitWriter<T> {
     inner: T,
 }
@@ -34,10 +42,12 @@ impl<T> SplitWriter<T> {
         SplitWriter { inner: io }
     }
 
+    /// Returns a shared reference to the underlying io object.
     pub fn inner(&self) -> &T {
         &self.inner
     }
 
+    /// Returns a mutable reference to the underlying io object.
     pub fn inner_mut(&mut self) -> &mut T {
         &mut self.inner
     }
