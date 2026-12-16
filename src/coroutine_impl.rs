@@ -22,7 +22,8 @@ use generator::{Generator, Gn};
 pub type EventResult = io::Error;
 
 pub struct EventSubscriber {
-    resource: *mut dyn EventSource,
+    resource: *mut (),
+    subscribe: unsafe fn(*mut (), CoroutineImpl),
 }
 
 // the EventSource is usually a heap obj that resides within the
@@ -30,13 +31,34 @@ pub struct EventSubscriber {
 unsafe impl Send for EventSubscriber {}
 
 impl EventSubscriber {
-    pub fn new(r: *mut dyn EventSource) -> Self {
-        EventSubscriber { resource: r }
+    /// Erase the lifetime of a borrowed `EventSource` so the subscriber can
+    /// be sent to another thread while the coroutine is suspended.
+    ///
+    /// # Safety
+    ///
+    /// The returned subscriber must be consumed exactly once, before
+    /// `resource` is dropped or accessed again. The caller is normally a
+    /// coroutine that suspends immediately after creating the subscriber, so
+    /// `resource` (often a stack local) stays untouched until `subscribe`
+    /// runs.
+    #[inline]
+    pub unsafe fn new<T: EventSource>(resource: &T) -> Self {
+        unsafe fn subscribe<T: EventSource>(resource: *mut (), co: CoroutineImpl) {
+            // SAFETY: `EventSubscriber::new` guarantees the pointer is valid
+            // and exclusively available until the subscriber is consumed.
+            unsafe { (&mut *(resource as *mut T)).subscribe(co) };
+        }
+        EventSubscriber {
+            resource: resource as *const T as *mut (),
+            subscribe: subscribe::<T>,
+        }
     }
 
+    #[inline]
     pub fn subscribe(self, c: CoroutineImpl) {
-        let resource = unsafe { &mut *self.resource };
-        resource.subscribe(c);
+        // SAFETY: `self.resource` is valid for this call; see
+        // `EventSubscriber::new`.
+        unsafe { (self.subscribe)(self.resource, c) };
     }
 }
 
@@ -353,9 +375,8 @@ impl Builder {
         let their_join = join.clone();
         let their_packet = packet.clone();
 
-        let subscriber = EventSubscriber {
-            resource: &DONE as &dyn EventSource as *const _ as *mut dyn EventSource,
-        };
+        // SAFETY: `DONE` has static lifetime and outlives every subscriber.
+        let subscriber = unsafe { EventSubscriber::new(&DONE) };
 
         let closure = move || {
             // trigger the JoinHandler

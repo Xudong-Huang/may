@@ -14,6 +14,16 @@ impl EventSource for Yield {
     }
 }
 
+/// Erase the lifetime of `resource` so the subscriber can be sent to another
+/// thread while the coroutine is suspended.
+#[inline]
+fn make_subscriber<T: EventSource>(resource: &T) -> EventSubscriber {
+    // SAFETY: every caller either yields or parks right after, so the
+    // coroutine stays suspended and `resource` remains alive and untouched
+    // until the subscriber is consumed by `EventSubscriber::subscribe`.
+    unsafe { EventSubscriber::new(resource) }
+}
+
 /// yield internal `EventSource` ref
 /// it's ok to return a ref of object on the generator's stack
 /// just like return the ref of a struct member
@@ -27,12 +37,7 @@ pub fn yield_with<T: EventSource>(resource: &T) {
         return resource.yield_back(cancel);
     }
 
-    let r = unsafe {
-        std::mem::transmute::<*const (dyn EventSource + '_), *mut (dyn EventSource + 'static)>(
-            resource as &dyn EventSource,
-        )
-    };
-    let es = EventSubscriber::new(r);
+    let es = make_subscriber(resource);
     co_yield_with(es);
 
     resource.yield_back(cancel);
@@ -45,23 +50,10 @@ pub fn yield_with_io<T: EventSource>(resource: &T, is_coroutine: bool) {
         #[cfg(feature = "io_cancel")]
         yield_with(resource);
         #[cfg(not(feature = "io_cancel"))]
-        {
-            let r = unsafe {
-                std::mem::transmute::<*const (dyn EventSource + '_), *mut (dyn EventSource + 'static)>(
-                    resource as &dyn EventSource,
-                )
-            };
-            let es = EventSubscriber::new(r);
-            co_yield_with(es);
-        }
+        co_yield_with(make_subscriber(resource));
     } else {
         // for thread is only park the thread
-        let r = unsafe {
-            std::mem::transmute::<*const (dyn EventSource + '_), *mut (dyn EventSource + 'static)>(
-                resource as &dyn EventSource,
-            )
-        };
-        let es = EventSubscriber::new(r);
+        let es = make_subscriber(resource);
         crate::io::thread::PROXY_CO_SENDER.with(|tx| {
             tx.send(es).unwrap();
         });
