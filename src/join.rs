@@ -68,8 +68,12 @@ pub struct JoinHandle<T> {
     panic: Arc<AtomicOption<Box<dyn Any + Send>>>,
 }
 
-unsafe impl<T: Send> Send for JoinHandle<T> {}
-unsafe impl<T: Sync> Sync for JoinHandle<T> {}
+// SAFETY: every constructor requires `T: Send + 'static` (see `spawn_impl`,
+// and `make_join_handle` is crate-private), so the packet never holds a
+// non-`Send` value that `join(self)` could hand to another thread. The handle
+// never exposes `T` through `&self`, so `Sync` is independent of `T`.
+unsafe impl<T> Send for JoinHandle<T> {}
+unsafe impl<T> Sync for JoinHandle<T> {}
 
 /// create a JoinHandle
 pub fn make_join_handle<T>(
