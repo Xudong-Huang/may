@@ -19,22 +19,27 @@ pub struct Join {
     // this is the only place that could set the panic Error
     // we use to communicate with JoinHandle so that can return the panic info
     // this must be ready before the trigger
-    panic: Arc<AtomicOption<Box<dyn Any + Send>>>,
+    panic: AtomicOption<Box<dyn Any + Send>>,
 }
 
 // this is the join resource type
 impl Join {
-    pub fn new(panic: Arc<AtomicOption<Box<dyn Any + Send>>>) -> Self {
+    pub fn new() -> Self {
         Join {
             to_wake: AtomicOption::none(),
             state: AtomicBool::new(true),
-            panic,
+            panic: AtomicOption::none(),
         }
     }
 
     // the the panic for the coroutine
     pub fn set_panic_data(&self, panic: Box<dyn Any + Send>) {
         self.panic.store(panic);
+    }
+
+    // take the panic data out, leaving the slot empty
+    pub fn take_panic_data(&self) -> Option<Box<dyn Any + Send>> {
+        self.panic.take()
     }
 
     pub fn trigger(&self) {
@@ -65,7 +70,6 @@ pub struct JoinHandle<T> {
     co: Coroutine,
     join: Arc<Join>,
     packet: Arc<AtomicOption<T>>,
-    panic: Arc<AtomicOption<Box<dyn Any + Send>>>,
 }
 
 // SAFETY: every constructor requires `T: Send + 'static` (see `spawn_impl`,
@@ -80,14 +84,8 @@ pub fn make_join_handle<T>(
     co: Coroutine,
     join: Arc<Join>,
     packet: Arc<AtomicOption<T>>,
-    panic: Arc<AtomicOption<Box<dyn Any + Send>>>,
 ) -> JoinHandle<T> {
-    JoinHandle {
-        co,
-        join,
-        packet,
-        panic,
-    }
+    JoinHandle { co, join, packet }
 }
 
 impl<T> JoinHandle<T> {
@@ -125,9 +123,11 @@ impl<T> JoinHandle<T> {
         self.join.wait();
 
         // take the result
-        self.packet
-            .take()
-            .ok_or_else(|| self.panic.take().unwrap_or_else(|| Box::new(Error::Cancel)))
+        self.packet.take().ok_or_else(|| {
+            self.join
+                .take_panic_data()
+                .unwrap_or_else(|| Box::new(Error::Cancel))
+        })
     }
 }
 

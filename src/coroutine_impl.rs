@@ -369,8 +369,7 @@ impl Builder {
         let stack_size = self.stack_size.unwrap_or_else(|| config().get_stack_size());
 
         // create a join resource, shared by waited coroutine and *this* coroutine
-        let panic = Arc::new(AtomicOption::none());
-        let join = Arc::new(Join::new(panic.clone()));
+        let join = Arc::new(Join::new());
         let packet = Arc::new(AtomicOption::none());
         let their_join = join.clone();
         let their_packet = packet.clone();
@@ -418,7 +417,7 @@ impl Builder {
         // attache the local storage to the coroutine
         co.set_local_data(Box::into_raw(local) as *mut u8);
 
-        Ok((co, make_join_handle(handle, join, packet, panic)))
+        Ok((co, make_join_handle(handle, join, packet)))
     }
 
     /// Spawns a new coroutine by taking ownership of the `Builder`, and returns an
