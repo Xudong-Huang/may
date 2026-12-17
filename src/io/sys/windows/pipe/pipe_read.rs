@@ -161,23 +161,18 @@ mod tests {
         let path = dir.path().join("race.bin");
         std::fs::write(&path, b"test").unwrap();
 
-        // Pick a file handle whose IOCP shard is not worker 0, so the
-        // completion is processed by a different worker than the one that
-        // runs `subscribe`.
-        let mut chosen = None;
-        for _ in 0..16 {
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(FILE_FLAG_OVERLAPPED)
-                .open(&path)
-                .unwrap();
-            let raw = file.as_raw_handle() as usize;
-            if !(raw >> 2).is_multiple_of(workers) {
-                chosen = Some(file);
-                break;
-            }
-        }
-        let file = chosen.expect("could not get a file handle on a non-zero shard");
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(&path)
+            .unwrap();
+
+        // The completion is processed by the handle's shard worker. Run the
+        // coroutine on a different worker so `subscribe` and the completion
+        // can race.
+        let raw = file.as_raw_handle() as usize;
+        let shard = (raw >> 2) % workers;
+        let submit_worker = (shard + 1) % workers;
 
         test_probe::WATCH_ADDR.store(0, Ordering::Release);
         test_probe::WAIT_OBSERVED.store(0, Ordering::Release);
@@ -193,12 +188,14 @@ mod tests {
 
         let (result_tx, result_rx) = mpsc::channel();
         let handle = unsafe {
-            crate::coroutine::Builder::new().id(0).spawn(move || {
-                let mut io = CoIo::new(file).unwrap();
-                let mut buf = [0u8; 4];
-                let res = io.read(&mut buf).map(|n| (n, buf));
-                let _ = result_tx.send(res);
-            })
+            crate::coroutine::Builder::new()
+                .id(submit_worker)
+                .spawn(move || {
+                    let mut io = CoIo::new(file).unwrap();
+                    let mut buf = [0u8; 4];
+                    let res = io.read(&mut buf).map(|n| (n, buf));
+                    let _ = result_tx.send(res);
+                })
         }
         .unwrap();
 
