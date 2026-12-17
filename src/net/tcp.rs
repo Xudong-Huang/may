@@ -460,6 +460,7 @@ impl TcpListener {
             }
         }
 
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut a = net_impl::TcpListenerAccept::new(self)?;
         yield_with_io(&a, a.is_coroutine);
         a.done()

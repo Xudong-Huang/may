@@ -822,7 +822,8 @@ impl UnixDatagram {
             }
         }
 
-        let reader = net_impl::UnixRecvFrom::new(self, buf);
+        #[cfg_attr(not(all(target_os = "linux", feature = "io_uring")), allow(unused_mut))]
+        let mut reader = net_impl::UnixRecvFrom::new(self, buf);
         yield_with_io(&reader, reader.is_coroutine);
         reader.done()
     }

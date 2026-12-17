@@ -23,8 +23,10 @@ use crate::yield_now::{get_co_para, yield_with_io};
 const WAKE_FLAG: usize = 0x8000_0000;
 
 pub struct RawIoBlock {
-    event_data: Arc<EventData>,
+    // Must be dropped first: it waits for a possibly still-running subscribe
+    // before the other fields it accesses are torn down.
     can_drop: DelayDrop,
+    event_data: Arc<EventData>,
 }
 
 impl RawIoBlock {

@@ -20,11 +20,13 @@ use crate::scheduler::get_scheduler;
 use crate::sync::delay_drop::DelayDrop;
 
 pub struct UnixStreamConnect {
-    event_data: Arc<EventData>,
-    io_data: IoData,
-    stream: Socket,
-    addr: SockAddr,
+    // Must be dropped first: it waits for a possibly still-running subscribe
+    // before the other fields it accesses are torn down.
     can_drop: DelayDrop,
+    event_data: Arc<EventData>,
+    io_data: Option<IoData>,
+    stream: Option<Socket>,
+    addr: SockAddr,
     pub(crate) is_coroutine: bool,
 }
 
@@ -38,8 +40,8 @@ impl UnixStreamConnect {
 
         Ok(UnixStreamConnect {
             event_data,
-            io_data: io,
-            stream: socket,
+            io_data: Some(io),
+            stream: Some(socket),
             addr,
             can_drop: DelayDrop::new(),
             is_coroutine: is_coroutine(),
@@ -53,12 +55,19 @@ impl UnixStreamConnect {
         Ok(false)
     }
 
-    pub fn done(self) -> io::Result<UnixStream> {
+    // Takes `&mut self` rather than `self`: moving the waiter would move its
+    // address-based `DelayDrop`, so a concurrent `subscribe` would reset the
+    // old copy while the moved copy spins forever in `DelayDrop::wait`.
+    pub fn done(&mut self) -> io::Result<UnixStream> {
         co_io_result(&self.event_data, self.is_coroutine)?;
-        let stream: std::os::unix::net::UnixStream = self.stream.into();
+        let stream = self.stream.take().expect("connect waiter already finished");
+        let stream: std::os::unix::net::UnixStream = stream.into();
+        let io_data = self
+            .io_data
+            .take()
+            .expect("connect waiter already finished");
         Ok(UnixStream::from_coio(crate::io::CoIo::from_raw(
-            stream,
-            self.io_data,
+            stream, io_data,
         )))
     }
 }
@@ -75,8 +84,12 @@ impl EventSource for UnixStreamConnect {
         s.get_selector()
             .add_io_timer(&self.event_data, Duration::from_secs(2));
 
+        let stream = self
+            .stream
+            .as_ref()
+            .expect("connect waiter already finished");
         let entry = opcode::Connect::new(
-            types::Fd(self.stream.as_raw_fd()),
+            types::Fd(stream.as_raw_fd()),
             self.addr.as_ptr() as *const libc::sockaddr,
             self.addr.len(),
         )

@@ -18,9 +18,11 @@ use crate::scheduler::get_scheduler;
 use crate::sync::delay_drop::DelayDrop;
 
 pub struct TcpListenerAccept<'a> {
+    // Must be dropped first: it waits for a possibly still-running subscribe
+    // before the other fields it accesses are torn down.
+    can_drop: DelayDrop,
     event_data: Arc<EventData>,
     socket: &'a std::net::TcpListener,
-    can_drop: DelayDrop,
     pub(crate) is_coroutine: bool,
 }
 
@@ -34,7 +36,10 @@ impl<'a> TcpListenerAccept<'a> {
         })
     }
 
-    pub fn done(self) -> io::Result<(TcpStream, SocketAddr)> {
+    // Takes `&self` rather than `self`: moving the waiter would move its
+    // address-based `DelayDrop`, so a concurrent `subscribe` would reset the
+    // old copy while the moved copy spins forever in `DelayDrop::wait`.
+    pub fn done(&self) -> io::Result<(TcpStream, SocketAddr)> {
         let fd = co_io_result(&self.event_data, self.is_coroutine)? as libc::c_int;
         // Accept returns the new socket; SOCK_NONBLOCK | SOCK_CLOEXEC were
         // passed with the Accept SQE.

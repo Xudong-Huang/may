@@ -18,6 +18,9 @@ use crate::scheduler::get_scheduler;
 use crate::sync::delay_drop::DelayDrop;
 
 pub struct UdpRecvFrom<'a> {
+    // Must be dropped first: it waits for a possibly still-running subscribe
+    // before the other fields it accesses are torn down.
+    can_drop: DelayDrop,
     event_data: Arc<EventData>,
     _buf: &'a mut [u8],
     _socket: &'a std::net::UdpSocket,
@@ -26,7 +29,6 @@ pub struct UdpRecvFrom<'a> {
     msg: Option<libc::msghdr>,
     #[cfg(feature = "io_timeout")]
     timeout: Option<Duration>,
-    can_drop: DelayDrop,
     pub(crate) is_coroutine: bool,
 }
 
@@ -51,7 +53,10 @@ impl<'a> UdpRecvFrom<'a> {
         }
     }
 
-    pub fn done(self) -> io::Result<(usize, SocketAddr)> {
+    // Takes `&self` rather than `self`: moving the waiter would move its
+    // address-based `DelayDrop`, so a concurrent `subscribe` would reset the
+    // old copy while the moved copy spins forever in `DelayDrop::wait`.
+    pub fn done(&self) -> io::Result<(usize, SocketAddr)> {
         let n = co_io_result(&self.event_data, self.is_coroutine)?;
         let msg = self
             .msg

@@ -24,13 +24,15 @@ use crate::sync::delay_drop::DelayDrop;
 /// the datagram with the std `recv_from`, which returns the address. Only this
 /// Unix-datagram path pays the extra syscall.
 pub struct UnixRecvFrom<'a> {
+    // Must be dropped first: it waits for a possibly still-running subscribe
+    // before the other fields it accesses are torn down.
+    can_drop: DelayDrop,
     event_data: Arc<EventData>,
     buf: &'a mut [u8],
     socket: &'a std::os::unix::net::UnixDatagram,
     peek: [u8; 1],
     #[cfg(feature = "io_timeout")]
     timeout: Option<Duration>,
-    can_drop: DelayDrop,
     pub(crate) is_coroutine: bool,
 }
 
@@ -48,7 +50,10 @@ impl<'a> UnixRecvFrom<'a> {
         }
     }
 
-    pub fn done(self) -> io::Result<(usize, SocketAddr)> {
+    // Takes `&mut self` rather than `self`: moving the waiter would move its
+    // address-based `DelayDrop`, so a concurrent `subscribe` would reset the
+    // old copy while the moved copy spins forever in `DelayDrop::wait`.
+    pub fn done(&mut self) -> io::Result<(usize, SocketAddr)> {
         co_io_result(&self.event_data, self.is_coroutine)?;
         self.socket.recv_from(self.buf)
     }
