@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::cancel::Cancel;
 use crate::config::config;
-use crate::join::{make_join_handle, Join, JoinHandle};
+use crate::join::{Join, JoinHandle};
 use crate::local::get_co_local_data;
 use crate::local::CoroutineLocal;
 use crate::park::Park;
@@ -417,7 +417,7 @@ impl Builder {
         // attache the local storage to the coroutine
         co.set_local_data(Box::into_raw(local) as *mut u8);
 
-        Ok((co, make_join_handle(handle, join, packet)))
+        Ok((co, JoinHandle::new(handle, join, packet)))
     }
 
     /// Spawns a new coroutine by taking ownership of the `Builder`, and returns an

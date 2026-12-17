@@ -73,22 +73,18 @@ pub struct JoinHandle<T> {
 }
 
 // SAFETY: every constructor requires `T: Send + 'static` (see `spawn_impl`,
-// and `make_join_handle` is crate-private), so the packet never holds a
+// and `JoinHandle::new` is crate-private), so the packet never holds a
 // non-`Send` value that `join(self)` could hand to another thread. The handle
 // never exposes `T` through `&self`, so `Sync` is independent of `T`.
 unsafe impl<T> Send for JoinHandle<T> {}
 unsafe impl<T> Sync for JoinHandle<T> {}
 
-/// create a JoinHandle
-pub fn make_join_handle<T>(
-    co: Coroutine,
-    join: Arc<Join>,
-    packet: Arc<AtomicOption<T>>,
-) -> JoinHandle<T> {
-    JoinHandle { co, join, packet }
-}
-
 impl<T> JoinHandle<T> {
+    /// create a JoinHandle
+    pub(crate) fn new(co: Coroutine, join: Arc<Join>, packet: Arc<AtomicOption<T>>) -> Self {
+        JoinHandle { co, join, packet }
+    }
+
     /// Extracts a handle to the underlying coroutine
     pub fn coroutine(&self) -> &Coroutine {
         &self.co
