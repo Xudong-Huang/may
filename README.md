@@ -104,6 +104,12 @@ ignore `O_NONBLOCK`, so their reads and writes are always submitted as
 worker thread instead of blocking it. See [parallel file
 reads][uring_file_read] and [parallel file copy][uring_file_copy].
 
+On Windows, `CoIo` can wrap regular files opened with `FILE_FLAG_OVERLAPPED`
+(for example via `std::os::windows::fs::OpenOptionsExt::custom_flags`); `CoIo`
+tracks the sequential file offset and supplies it in each overlapped request.
+See [parallel file reads on Windows][windows_file_read] and [parallel file copy
+on Windows][windows_file_copy].
+
 ----------
 
 ## More examples
@@ -120,6 +126,8 @@ reads][uring_file_read] and [parallel file copy][uring_file_copy].
 * [WebSockets][websocket]
 * [Parallel file reads with io_uring][uring_file_read]
 * [Parallel file copy with io_uring][uring_file_copy]
+* [Parallel file reads with CoIo on Windows][windows_file_read]
+* [Parallel file copy with CoIo on Windows][windows_file_copy]
 
 
 ----------
@@ -173,6 +181,8 @@ May is licensed under either of the following, at your option:
 [websocket]:examples/websocket.rs
 [uring_file_read]:examples/uring_file_read.rs
 [uring_file_copy]:examples/uring_file_copy.rs
+[windows_file_read]:examples/windows_file_read.rs
+[windows_file_copy]:examples/windows_file_copy.rs
 [cls]:docs/CLS_instead_of_TLS.md
 [go]:https://tour.golang.org/concurrency/1
 [tokio]:https://github.com/tokio-rs/tokio/blob/master/examples/echo.rs

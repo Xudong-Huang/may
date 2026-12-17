@@ -40,6 +40,13 @@ impl DelayDrop {
     /// Safe to call from both the kernel owner and a concurrent `Drop`.
     pub fn wait(&self) {
         while self.can_drop.load(Ordering::Acquire) == 2 {
+            #[cfg(test)]
+            {
+                let addr = self as *const Self as usize;
+                if test_probe::WATCH_ADDR.load(Ordering::Acquire) == addr {
+                    test_probe::WAIT_OBSERVED.store(addr, Ordering::Release);
+                }
+            }
             yield_now();
         }
     }
@@ -57,4 +64,15 @@ impl Drop for DelayDrop {
         // wait for drop
         self.wait();
     }
+}
+
+/// Test-only probe for the concurrent-resume race: a test registers the
+/// address of the waiter's `DelayDrop` before releasing another worker, and
+/// this records when `wait` actually observes an active guard at that address.
+#[cfg(test)]
+pub(crate) mod test_probe {
+    use std::sync::atomic::AtomicUsize;
+
+    pub(crate) static WATCH_ADDR: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static WAIT_OBSERVED: AtomicUsize = AtomicUsize::new(0);
 }

@@ -460,7 +460,7 @@ impl TcpListener {
             }
         }
 
-        let a = net_impl::TcpListenerAccept::new(self)?;
+        let mut a = net_impl::TcpListenerAccept::new(self)?;
         yield_with_io(&a, a.is_coroutine);
         a.done()
     }

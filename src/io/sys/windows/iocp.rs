@@ -248,6 +248,7 @@ impl Selector {
             // info!("select got overlapped, status = {}", overlapped.Internal);
 
             const STATUS_CANCELLED_U32: u32 = STATUS_CANCELLED as u32;
+            const STATUS_END_OF_FILE_U32: u32 = STATUS_END_OF_FILE as u32;
             // check the status
             match overlapped.Internal as u32 {
                 ERROR_OPERATION_ABORTED | STATUS_CANCELLED_U32 => {
@@ -255,11 +256,15 @@ impl Selector {
                     set_co_para(&mut co, io::Error::new(io::ErrorKind::TimedOut, "timeout"));
                     // timer data is popped already
                 }
-                NO_ERROR => {
+                NO_ERROR | STATUS_END_OF_FILE_U32 => {
                     // do nothing here
                     // need a way to detect timeout, it's not safe to del timer here
                     // according to windows API it's can't cancel the completed io operation
                     // the timeout function would remove the timer handle
+                    //
+                    // STATUS_END_OF_FILE is a normal completion for a read at
+                    // the end of a file, with zero bytes transferred
+                    // (InternalHigh is 0), so the read returns 0.
                 }
                 err => {
                     error!("iocp err=0x{err:08x}");

@@ -1,5 +1,7 @@
 ## Unreleased
 
+* support regular files in Windows `CoIo`: disk handles are tracked as a sequential offset and each `OVERLAPPED` request carries it (pipes ignore it); end-of-file completions read as zero bytes, and `into_inner` syncs the handle's file pointer to the reached position; add regular-file tests and the `windows_file_read`/`windows_file_copy` examples
+* fix a Windows io busy loop when an IOCP completion resumes the coroutine before `subscribe` returns: waiters are no longer moved out of their stack slot in `done` and drop their `DelayDrop` guard first, so the concurrent guard drop is observed instead of spinning in `yield_now`; add a deterministic regression test for the concurrent-resume race
 * fold the panic payload slot into `Join`, removing the extra `Arc<AtomicOption<...>>` allocation per spawned coroutine (internal cleanup, no API change)
 * make the `JoinHandle` constructor a crate-private `JoinHandle::new` instead of a free `make_join_handle` function (internal cleanup, no API change)
 * make `JoinHandle` `Send + Sync` regardless of the result type `T`, matching `std::thread::JoinHandle`; every spawn API still requires `T: Send`

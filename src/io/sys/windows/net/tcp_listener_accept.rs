@@ -16,11 +16,13 @@ use crate::sync::delay_drop::DelayDrop;
 use windows_sys::Win32::Foundation::*;
 
 pub struct TcpListenerAccept<'a> {
+    // Must be dropped first: it waits for a possibly still-running subscribe
+    // before the other fields it accesses are torn down.
+    can_drop: DelayDrop,
     io_data: Arc<EventData>,
     socket: &'a ::std::net::TcpListener,
-    ret: ::std::net::TcpStream,
+    ret: Option<::std::net::TcpStream>,
     addr: AcceptAddrsBuf,
-    can_drop: DelayDrop,
     pub(crate) is_coroutine: bool,
 }
 
@@ -38,17 +40,20 @@ impl<'a> TcpListenerAccept<'a> {
         Ok(TcpListenerAccept {
             io_data: Arc::new(EventData::new(socket.as_raw_socket() as HANDLE)),
             socket: socket.inner(),
-            ret: stream,
+            ret: Some(stream),
             addr: AcceptAddrsBuf::new(),
             can_drop: DelayDrop::new(),
             is_coroutine: is_coroutine(),
         })
     }
 
-    pub fn done(self) -> io::Result<(TcpStream, SocketAddr)> {
+    // Takes `&mut self` rather than `self`: moving the waiter would move its
+    // address-based `DelayDrop`, so a concurrent `subscribe` would reset the
+    // old copy while the moved copy spins forever in `DelayDrop::wait`.
+    pub fn done(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
         co_io_result(&self.io_data, self.is_coroutine)?;
         let socket = &self.socket;
-        let ss = self.ret;
+        let ss = self.ret.take().expect("accept waiter already finished");
         let s = accept_complete(socket.as_raw_socket(), &ss).and_then(|_| {
             ss.set_nonblocking(true)?;
             add_socket(&ss).map(|io| TcpStream::from_stream(ss, io))
@@ -77,7 +82,7 @@ impl EventSource for TcpListenerAccept<'_> {
         co_try!(s, self.io_data.co.take().expect("can't get co"), unsafe {
             accept_overlapped(
                 self.socket.as_raw_socket(),
-                &self.ret,
+                self.ret.as_ref().expect("accept waiter already finished"),
                 &mut self.addr,
                 self.io_data.get_overlapped(),
             )

@@ -848,9 +848,14 @@ pub unsafe fn pipe_read_overlapped(
     handle: RawHandle,
     buf: &mut [u8],
     overlapped: *mut OVERLAPPED,
+    offset: u64,
 ) -> io::Result<Option<usize>> {
     let wait = FALSE;
     let len = std::cmp::min(buf.len(), u32::MAX as usize) as u32;
+    // Regular files read at the offset in OVERLAPPED and do not use or
+    // advance the handle's file pointer; pipes ignore these fields.
+    (*overlapped).Anonymous.Anonymous.Offset = offset as u32;
+    (*overlapped).Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
     let res = cvt_ret({
         ReadFile(
             handle as HANDLE,
@@ -886,9 +891,14 @@ pub unsafe fn pipe_write_overlapped(
     handle: RawHandle,
     buf: &[u8],
     overlapped: *mut OVERLAPPED,
+    offset: u64,
 ) -> io::Result<Option<usize>> {
     let wait = FALSE;
     let len = std::cmp::min(buf.len(), u32::MAX as usize) as u32;
+    // Regular files write at the offset in OVERLAPPED and do not use or
+    // advance the handle's file pointer; pipes ignore these fields.
+    (*overlapped).Anonymous.Anonymous.Offset = offset as u32;
+    (*overlapped).Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
     let res = cvt_ret({
         WriteFile(
             handle as HANDLE,

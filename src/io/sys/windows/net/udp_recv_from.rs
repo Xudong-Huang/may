@@ -18,13 +18,15 @@ use crate::sync::delay_drop::DelayDrop;
 use windows_sys::Win32::Foundation::*;
 
 pub struct UdpRecvFrom<'a> {
+    // Must be dropped first: it waits for a possibly still-running subscribe
+    // before the other fields it accesses are torn down.
+    can_drop: DelayDrop,
     io_data: Arc<EventData>,
     buf: &'a mut [u8],
     socket: &'a ::std::net::UdpSocket,
     addr: SocketAddrBuf,
     #[cfg(feature = "io_timeout")]
     timeout: Option<Duration>,
-    can_drop: DelayDrop,
     pub(crate) is_coroutine: bool,
 }
 
@@ -42,7 +44,10 @@ impl<'a> UdpRecvFrom<'a> {
         }
     }
 
-    pub fn done(self) -> io::Result<(usize, SocketAddr)> {
+    // Takes `&self` rather than `self`: moving the waiter would move its
+    // address-based `DelayDrop`, so a concurrent `subscribe` would reset the
+    // old copy while the moved copy spins forever in `DelayDrop::wait`.
+    pub fn done(&self) -> io::Result<(usize, SocketAddr)> {
         let size = co_io_result(&self.io_data, self.is_coroutine)?;
         let addr = self
             .addr

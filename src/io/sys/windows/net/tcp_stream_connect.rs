@@ -18,12 +18,14 @@ use crate::sync::delay_drop::DelayDrop;
 use windows_sys::Win32::Foundation::*;
 
 pub struct TcpStreamConnect {
+    // Must be dropped first: it waits for a possibly still-running subscribe
+    // before the other fields it accesses are torn down.
+    can_drop: DelayDrop,
     io_data: Arc<EventData>,
-    stream: std::net::TcpStream,
+    stream: Option<std::net::TcpStream>,
     #[cfg(feature = "io_timeout")]
     timeout: Option<Duration>,
     addr: SocketAddr,
-    can_drop: DelayDrop,
     pub(crate) is_coroutine: bool,
 }
 
@@ -70,7 +72,7 @@ impl TcpStreamConnect {
                         add_socket(&s).map(|_io| TcpStreamConnect {
                             io_data: Arc::new(EventData::new(s.as_raw_socket() as HANDLE)),
                             addr,
-                            stream: s,
+                            stream: Some(s),
                             #[cfg(feature = "io_timeout")]
                             timeout,
                             can_drop: DelayDrop::new(),
@@ -88,9 +90,12 @@ impl TcpStreamConnect {
         Ok(false)
     }
 
-    pub fn done(self) -> io::Result<TcpStream> {
+    // Takes `&mut self` rather than `self`: moving the waiter would move its
+    // address-based `DelayDrop`, so a concurrent `subscribe` would reset the
+    // old copy while the moved copy spins forever in `DelayDrop::wait`.
+    pub fn done(&mut self) -> io::Result<TcpStream> {
         co_io_result(&self.io_data, self.is_coroutine)?;
-        let stream = self.stream;
+        let stream = self.stream.take().expect("connect waiter already finished");
         connect_complete(stream.as_raw_socket())?;
         Ok(TcpStream::from_stream(stream, IoData))
     }
@@ -109,9 +114,13 @@ impl EventSource for TcpStreamConnect {
         self.io_data.co.store(co);
 
         // call the overlapped connect API
+        let stream = self
+            .stream
+            .as_ref()
+            .expect("connect waiter already finished");
         co_try!(s, self.io_data.co.take().expect("can't get co"), unsafe {
             connect_overlapped(
-                self.stream.as_raw_socket(),
+                stream.as_raw_socket(),
                 &self.addr,
                 &[],
                 self.io_data.get_overlapped(),

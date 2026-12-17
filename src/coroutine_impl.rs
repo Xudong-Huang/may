@@ -683,6 +683,11 @@ pub(crate) fn run_coroutine(mut co: CoroutineImpl) {
             let local = unsafe { &mut *get_co_local(&co) };
             let join = local.get_join();
             // set the panic data
+            // TODO: once the generator crate exposes the context's `overflowed`
+            // flag (e.g. an `is_overflowed()` accessor, in the next release),
+            // read it instead of matching `Error::StackErr` below: the flag is
+            // only set by the overflow handler, while `Error` is public and a
+            // body could panic with `StackErr` itself.
             let mut overflowed = false;
             if let Some(panic) = co.get_panic_data() {
                 overflowed = matches!(

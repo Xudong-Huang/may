@@ -17,6 +17,7 @@ pub struct PipeWrite<'a> {
     io_data: Arc<EventData>,
     buf: &'a [u8],
     pipe: RawHandle,
+    offset: u64,
     #[cfg(feature = "io_timeout")]
     timeout: Option<Duration>,
     pub(crate) is_coroutine: bool,
@@ -26,6 +27,7 @@ impl<'a> PipeWrite<'a> {
     pub fn new<T: AsRawHandle>(
         s: &T,
         buf: &'a [u8],
+        offset: u64,
         #[cfg(feature = "io_timeout")] timeout: Option<Duration>,
     ) -> Self {
         let pipe = s.as_raw_handle();
@@ -33,6 +35,7 @@ impl<'a> PipeWrite<'a> {
             io_data: Arc::new(EventData::new(pipe)),
             buf,
             pipe,
+            offset,
             #[cfg(feature = "io_timeout")]
             timeout,
             is_coroutine: is_coroutine(),
@@ -63,7 +66,12 @@ impl EventSource for PipeWrite<'_> {
         self.io_data.co.store(co);
         // call the overlapped write API
         co_try!(s, self.io_data.co.take().expect("can't get co"), unsafe {
-            pipe_write_overlapped(self.pipe, self.buf, self.io_data.get_overlapped())
+            pipe_write_overlapped(
+                self.pipe,
+                self.buf,
+                self.io_data.get_overlapped(),
+                self.offset,
+            )
         });
 
         // a timer that fired while the request was being submitted could not
