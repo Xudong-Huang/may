@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::cancel::Cancel;
 use crate::config::config;
 use crate::join::{Join, JoinHandle};
+use crate::likely::unlikely;
 use crate::local::get_co_local_data;
 use crate::local::CoroutineLocal;
 use crate::park::Park;
@@ -86,23 +87,20 @@ impl Done {
         // just consume the coroutine
         // destroy the local storage
         let local = unsafe { Box::from_raw(get_co_local(&co)) };
-        let name = local.get_co().name();
-
-        // recycle the coroutine
-        let (size, used) = co.stack_usage();
-        // The usage check alone misses most overflows: without full usage
-        // tracking (odd stack size) only a few words at the bottom of the
-        // stack are sampled, and an overflowing frame need not write them.
-        if overflowed || used == size {
-            eprintln!("stack overflow detected, size={size}");
+        let stack_size = local.get_co().stack_size();
+        if unlikely(overflowed) {
+            eprintln!("stack overflow detected, size={stack_size}");
             ::std::process::exit(1);
         }
         // show the actual used stack size in debug log
-        if local.get_co().stack_size() & 1 == 1 {
+        if stack_size & 1 == 1 {
+            let name = local.get_co().name();
+            let (size, used) = co.stack_usage();
             println!("coroutine name = {name:?}, stack size = {size},  used size = {used}");
         }
 
-        if size == config().get_stack_size() {
+        // recycle the coroutine
+        if stack_size == config().get_stack_size() {
             get_scheduler().pool.put(co);
         }
     }
