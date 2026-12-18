@@ -79,8 +79,8 @@ pub trait EventSource {
 pub struct Done;
 
 impl Done {
-    /// `overflowed` is set when the coroutine ended with the generator's
-    /// `Error::StackErr`, i.e. it ran into its stack guard page.
+    /// `overflowed` is set when the coroutine overflowed its stack, i.e. it
+    /// ran into its stack guard page.
     fn drop_coroutine(co: CoroutineImpl, overflowed: bool) {
         // assert!(co.is_done(), "unfinished coroutine detected");
         // just consume the coroutine
@@ -683,17 +683,8 @@ pub(crate) fn run_coroutine(mut co: CoroutineImpl) {
             let local = unsafe { &mut *get_co_local(&co) };
             let join = local.get_join();
             // set the panic data
-            // TODO: once the generator crate exposes the context's `overflowed`
-            // flag (e.g. an `is_overflowed()` accessor, in the next release),
-            // read it instead of matching `Error::StackErr` below: the flag is
-            // only set by the overflow handler, while `Error` is public and a
-            // body could panic with `StackErr` itself.
-            let mut overflowed = false;
+            let overflowed = co.is_overflowed();
             if let Some(panic) = co.get_panic_data() {
-                overflowed = matches!(
-                    panic.downcast_ref::<generator::Error>(),
-                    Some(generator::Error::StackErr)
-                );
                 join.set_panic_data(panic);
             }
             // trigger the join here
