@@ -30,21 +30,21 @@ May is a high-performance library for programming stackful coroutines with which
 
 ## Features
 * The stackful coroutine implementation is based on [generator][generator];
-* Support schedule on a configurable number of threads for multi-core systems;
+* Support work-stealing scheduling on a configurable number of worker threads for multi-core systems, with optional CPU core pinning;
 * Support coroutine version of a local storage ([CLS][cls]);
-* Support efficient asynchronous network I/O;
-* Support Unix domain sockets on Windows through `may::os::windows::net` (stream sockets, Windows 10 version 1803 or later);
-* Support a completion-based `io_uring` I/O backend on Linux (opt-in), including regular-file access through `CoIo`;
+* Support efficient asynchronous network I/O, including Unix domain sockets on Unix and Windows (stream sockets on Windows, Windows 10 version 1803 or later), with read/write timeouts;
+* Support a completion-based `io_uring` I/O backend on Linux (opt-in);
+* Support coroutine-aware file and pipe I/O through `CoIo`, including regular files on Windows and under the Linux `io_uring` backend;
 * Support efficient timer management;
-* Support standard synchronization primitives, a semaphore, an MPMC channel, etc;
-* Support cancellation of coroutines;
+* Support standard synchronization primitives, semaphores, wait groups, and SPSC/MPSC/MPMC channels;
+* Support cancellation of coroutines, including pending I/O operations;
 * Support graceful panic handling that will not affect other coroutines;
 * Support scoped coroutine creation;
 * Support general selection for all the coroutine API;
+* Support configurable coroutine stack size and coroutine pool capacity;
 * All the coroutine API are compatible with the standard library semantics;
 * All the coroutine API can be safely called in multi-threaded context;
-* Both stable, beta, and nightly channels are supported;
-* x86_64 GNU/Linux, x86_64 Windows, x86_64 macOS, AArch64 GNU/Linux, and AArch64 macOS are supported.
+* Supported architectures and platforms follow the [generator] crate's platform support (see its README for the current matrix).
 
 ----------
 
