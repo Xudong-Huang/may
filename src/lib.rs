@@ -9,6 +9,8 @@
 //! * Support schedule on a configurable number of threads for multi-core systems;
 //! * Support coroutine's version of a local storage ([CLS][cls]);
 //! * Support efficient asynchronous network I/O;
+//! * Support Unix domain sockets on Windows through [`os::windows::net`]
+//!   (stream sockets, Windows 10 version 1803 or later);
 //! * Support a completion-based `io_uring` I/O backend on Linux (opt-in),
 //!   including regular-file access through `CoIo`;
 //! * Support efficient timer management;

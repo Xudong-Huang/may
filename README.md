@@ -33,6 +33,7 @@ May is a high-performance library for programming stackful coroutines with which
 * Support schedule on a configurable number of threads for multi-core systems;
 * Support coroutine version of a local storage ([CLS][cls]);
 * Support efficient asynchronous network I/O;
+* Support Unix domain sockets on Windows through `may::os::windows::net` (stream sockets, Windows 10 version 1803 or later);
 * Support a completion-based `io_uring` I/O backend on Linux (opt-in), including regular-file access through `CoIo`;
 * Support efficient timer management;
 * Support standard synchronization primitives, a semaphore, an MPMC channel, etc;

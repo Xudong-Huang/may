@@ -596,35 +596,35 @@ pub unsafe fn socket_write(
     cvt(r, bytes_written)
 }
 
-pub unsafe fn connect_overlapped(
+static CONNECTEX: WsaExtension = WsaExtension {
+    guid: GUID {
+        data1: 0x25a207b9,
+        data2: 0xddf3,
+        data3: 0x4660,
+        data4: [0x8e, 0xe9, 0x76, 0xe5, 0x8c, 0x74, 0x06, 0x3e],
+    },
+    val: AtomicUsize::new(0),
+};
+
+unsafe fn connect_ex_raw(
     socket: RawSocket,
-    addr: &SocketAddr,
+    name: *const SOCKADDR,
+    namelen: i32,
     buf: &[u8],
     overlapped: *mut OVERLAPPED,
 ) -> io::Result<Option<usize>> {
-    static CONNECTEX: WsaExtension = WsaExtension {
-        guid: GUID {
-            data1: 0x25a207b9,
-            data2: 0xddf3,
-            data3: 0x4660,
-            data4: [0x8e, 0xe9, 0x76, 0xe5, 0x8c, 0x74, 0x06, 0x3e],
-        },
-        val: AtomicUsize::new(0),
-    };
-
     let socket = socket as SOCKET;
 
     let ptr = CONNECTEX.get(socket)?;
     assert!(ptr != 0);
     let connect_ex = std::mem::transmute::<usize, LPFN_CONNECTEX>(ptr).unwrap();
 
-    let (addr_buf, addr_len) = socket_addr_to_ptrs(addr);
     let mut bytes_sent: u32 = 0;
     let r = connect_ex(
         socket,
-        addr_buf.as_ptr(),
-        addr_len,
-        buf.as_ptr() as *mut _,
+        name,
+        namelen,
+        buf.as_ptr() as *const _,
         buf.len() as u32,
         &mut bytes_sent,
         overlapped,
@@ -634,6 +634,32 @@ pub unsafe fn connect_overlapped(
     } else {
         last_err()
     }
+}
+
+pub unsafe fn connect_overlapped(
+    socket: RawSocket,
+    addr: &SocketAddr,
+    buf: &[u8],
+    overlapped: *mut OVERLAPPED,
+) -> io::Result<Option<usize>> {
+    let (addr_buf, addr_len) = socket_addr_to_ptrs(addr);
+    connect_ex_raw(socket, addr_buf.as_ptr(), addr_len, buf, overlapped)
+}
+
+/// Submit an overlapped `ConnectEx` request for an `AF_UNIX` socket.
+pub unsafe fn connect_unix_overlapped(
+    socket: RawSocket,
+    addr: *const SOCKADDR_UN,
+    addr_len: u32,
+    overlapped: *mut OVERLAPPED,
+) -> io::Result<Option<usize>> {
+    connect_ex_raw(
+        socket,
+        addr as *const SOCKADDR,
+        addr_len as i32,
+        &[],
+        overlapped,
+    )
 }
 
 pub fn connect_complete(socket: RawSocket) -> io::Result<()> {
@@ -761,22 +787,23 @@ impl AcceptAddrs<'_> {
     }
 }
 
-pub unsafe fn accept_overlapped(
+static ACCEPTEX: WsaExtension = WsaExtension {
+    guid: GUID {
+        data1: 0xb5367df1,
+        data2: 0xcbac,
+        data3: 0x11cf,
+        data4: [0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92],
+    },
+    val: AtomicUsize::new(0),
+};
+
+/// Submit an overlapped `AcceptEx` request with a raw accept socket.
+pub unsafe fn accept_overlapped_raw(
     me: RawSocket,
-    socket: &TcpStream,
+    socket: RawSocket,
     addrs: &mut AcceptAddrsBuf,
     overlapped: *mut OVERLAPPED,
 ) -> io::Result<bool> {
-    static ACCEPTEX: WsaExtension = WsaExtension {
-        guid: GUID {
-            data1: 0xb5367df1,
-            data2: 0xcbac,
-            data3: 0x11cf,
-            data4: [0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92],
-        },
-        val: AtomicUsize::new(0),
-    };
-
     let ptr = ACCEPTEX.get(me as SOCKET)?;
     assert!(ptr != 0);
     let accept_ex = std::mem::transmute::<usize, LPFN_ACCEPTEX>(ptr).unwrap();
@@ -785,7 +812,7 @@ pub unsafe fn accept_overlapped(
     let (a, b, c, d) = (*addrs).args();
     let r = accept_ex(
         me as SOCKET,
-        socket.as_raw_socket() as SOCKET,
+        socket as SOCKET,
         a,
         b,
         c,
@@ -802,11 +829,20 @@ pub unsafe fn accept_overlapped(
     Ok(succeeded)
 }
 
-pub fn accept_complete(me: RawSocket, socket: &TcpStream) -> io::Result<()> {
+pub unsafe fn accept_overlapped(
+    me: RawSocket,
+    socket: &TcpStream,
+    addrs: &mut AcceptAddrsBuf,
+    overlapped: *mut OVERLAPPED,
+) -> io::Result<bool> {
+    accept_overlapped_raw(me, socket.as_raw_socket(), addrs, overlapped)
+}
+
+pub fn accept_complete_raw(me: RawSocket, socket: RawSocket) -> io::Result<()> {
     const SO_UPDATE_ACCEPT_CONTEXT: i32 = 0x700B;
     let result = unsafe {
         setsockopt(
-            socket.as_raw_socket() as SOCKET,
+            socket as SOCKET,
             SOL_SOCKET as _,
             SO_UPDATE_ACCEPT_CONTEXT,
             &me as *const _ as *mut _,
@@ -818,6 +854,10 @@ pub fn accept_complete(me: RawSocket, socket: &TcpStream) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+pub fn accept_complete(me: RawSocket, socket: &TcpStream) -> io::Result<()> {
+    accept_complete_raw(me, socket.as_raw_socket())
 }
 
 /// A type to represent a buffer in which a socket address will be stored.
