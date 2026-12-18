@@ -31,6 +31,23 @@ where
 }
 
 #[test]
+fn co_io_regular_file_requires_overlapped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sync.bin");
+    std::fs::write(&path, b"regular").unwrap();
+
+    // A handle opened without FILE_FLAG_OVERLAPPED is rejected up front instead
+    // of failing later when it is associated with the completion port.
+    let file = std::fs::File::open(&path).unwrap();
+    let err: std::io::Error = match CoIo::new(file) {
+        Ok(_) => panic!("non-overlapped file handle must be rejected"),
+        Err(e) => e.into(),
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("FILE_FLAG_OVERLAPPED"));
+}
+
+#[test]
 fn co_io_regular_file_read() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.bin");

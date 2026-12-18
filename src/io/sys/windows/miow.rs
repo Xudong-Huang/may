@@ -20,6 +20,64 @@ type BOOL = i32;
 const TRUE: BOOL = 1;
 const FALSE: BOOL = 0;
 
+#[link(name = "ntdll")]
+extern "system" {
+    /// Queried directly because the Win32 `GetFileInformationByHandleEx`
+    /// class enum has no `FileModeInfo` entry.
+    fn NtQueryInformationFile(
+        file_handle: HANDLE,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        file_information: *mut std::ffi::c_void,
+        length: u32,
+        file_information_class: i32,
+    ) -> NTSTATUS;
+}
+
+/// `FILE_INFORMATION_CLASS::FileModeInformation`
+const FILE_MODE_INFORMATION: i32 = 16;
+/// `FILE_SYNCHRONOUS_IO_ALERT` in `FILE_MODE_INFORMATION.Mode`
+const FILE_SYNCHRONOUS_IO_ALERT: u32 = 0x10;
+/// `FILE_SYNCHRONOUS_IO_NONALERT` in `FILE_MODE_INFORMATION.Mode`; `CreateFile`
+/// sets it when `FILE_FLAG_OVERLAPPED` is not passed.
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+
+/// Check that a disk file handle was opened with `FILE_FLAG_OVERLAPPED`.
+///
+/// Windows has no Win32 query for the flags a handle was opened with, but the
+/// NT `FileModeInformation` query reports the synchronization bits: a handle
+/// opened for synchronous I/O has `FILE_SYNCHRONOUS_IO_NONALERT` (or `_ALERT`)
+/// set, while an overlapped handle has neither. Such a handle cannot be
+/// associated with the I/O completion port, and `ReadFile`/`WriteFile` on it
+/// would block the worker thread.
+pub fn check_overlapped(handle: RawHandle) -> io::Result<()> {
+    let mut iosb = IO_STATUS_BLOCK::default();
+    let mut mode: u32 = 0;
+    // SAFETY: `handle` is an open handle owned by the caller, `iosb` and
+    // `mode` are valid out pointers, and the length matches `mode`.
+    let status = unsafe {
+        NtQueryInformationFile(
+            handle as HANDLE,
+            &mut iosb,
+            (&mut mode as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            FILE_MODE_INFORMATION,
+        )
+    };
+    if status < 0 {
+        // If the query itself failed, leave the decision to
+        // `CreateIoCompletionPort`, which rejects non-overlapped handles with
+        // `ERROR_INVALID_PARAMETER` when the handle is registered.
+        return Ok(());
+    }
+    if mode & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "regular file handle must be opened with FILE_FLAG_OVERLAPPED",
+        ));
+    }
+    Ok(())
+}
+
 /// A handle to an Windows I/O Completion Port.
 #[derive(Debug)]
 pub struct CompletionPort {

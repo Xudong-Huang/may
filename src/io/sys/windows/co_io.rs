@@ -9,6 +9,7 @@ use std::os::windows::io::{AsRawHandle, IntoRawHandle, RawHandle};
 use std::time::Duration;
 
 use self::io_impl::co_io_err::Error;
+use super::miow::check_overlapped;
 use super::pipe::{PipeRead, PipeWrite};
 use crate::io as io_impl;
 #[cfg(feature = "io_timeout")]
@@ -23,14 +24,17 @@ use windows_sys::Win32::Storage::FileSystem::{
 ///
 /// Pipes, consoles and sockets have no byte offset and ignore the
 /// `Offset`/`OffsetHigh` members of `OVERLAPPED`, so `None` is returned for
-/// them. Overlapped reads and writes on a disk handle use the offset in
-/// `OVERLAPPED` instead of the handle's file pointer and do not advance the
-/// file pointer, so [`CoIo`] tracks the position itself.
+/// them. A disk file handle that was not opened with `FILE_FLAG_OVERLAPPED`
+/// is rejected with [`io::ErrorKind::InvalidInput`]. Overlapped reads and
+/// writes on a disk handle use the offset in `OVERLAPPED` instead of the
+/// handle's file pointer and do not advance the file pointer, so [`CoIo`]
+/// tracks the position itself.
 fn query_file_offset(handle: RawHandle) -> io::Result<Option<u64>> {
     // SAFETY: `handle` is an open handle owned by the caller.
     if unsafe { GetFileType(handle as HANDLE) } != FILE_TYPE_DISK {
         return Ok(None);
     }
+    check_overlapped(handle)?;
     let mut pos: i64 = 0;
     // A zero-distance move from FILE_CURRENT only queries the file pointer.
     // SAFETY: `handle` is valid and `pos` is a valid out pointer.
@@ -55,9 +59,10 @@ fn query_file_offset(handle: RawHandle) -> io::Result<Option<u64>> {
 ///
 /// A regular file handle must be opened with `FILE_FLAG_OVERLAPPED` (for
 /// example with [`std::os::windows::fs::OpenOptionsExt::custom_flags`]) so it
-/// can be registered with the I/O completion port. `CoIo` keeps track of the
-/// file offset for disk handles and fills it into each request; the offset of
-/// pipes is ignored by the system.
+/// can be registered with the I/O completion port; [`CoIo::new`] rejects a
+/// disk handle opened without it with [`io::ErrorKind::InvalidInput`]. `CoIo`
+/// keeps track of the file offset for disk handles and fills it into each
+/// request; the offset of pipes is ignored by the system.
 #[derive(Debug)]
 pub struct CoIo<T: AsRawHandle> {
     inner: T,
