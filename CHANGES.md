@@ -1,5 +1,6 @@
 ## Unreleased
 
+* update `generator` to 0.8.17 to pick up the fix for the Windows stack guard page size
 * add `may::os::windows::net::{UnixStream, UnixListener, SocketAddr}` for Windows Unix domain sockets (Windows 10 version 1803 or later), backed by overlapped `ConnectEx`/`AcceptEx` and IOCP with coroutine-aware connect/accept, `io_timeout`, `io_cancel`, `SplitIo`, and `AsRawSocket` conversions; Windows supports only stream sockets with pathname addresses, so there is no `UnixDatagram`, `pair()`, or abstract namespace
 * reject Windows `CoIo` regular files opened without `FILE_FLAG_OVERLAPPED` with `InvalidInput` at `CoIo::new` (queried with `NtQueryInformationFile(FileModeInformation)`, since Win32 has no equivalent query), instead of failing later with `ERROR_INVALID_PARAMETER` from the completion port registration
 * support regular files in Windows `CoIo`: disk handles are tracked as a sequential offset and each `OVERLAPPED` request carries it (pipes ignore it); end-of-file completions read as zero bytes, and `into_inner` syncs the handle's file pointer to the reached position; add regular-file tests and the `windows_file_read`/`windows_file_copy` examples
