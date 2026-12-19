@@ -3,12 +3,13 @@ use smallvec::SmallVec;
 
 use crate::atomic::{AtomicPtr, AtomicUsize};
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::cmp;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 // size for block_node
 pub const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
@@ -101,6 +102,21 @@ impl<T> BlockNode<T> {
             std::hint::spin_loop();
         }
         unsafe { data.value.get().read().assume_init() }
+    }
+
+    /// Peek the indexed value.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no pop/bulk_pop runs while the returned reference is
+    /// held.
+    #[inline]
+    unsafe fn peek(&self, id: usize) -> &T {
+        let data = unsafe { self.data.get_unchecked(id) };
+        while data.ready.load(Ordering::Acquire) == 0 {
+            std::hint::spin_loop();
+        }
+        (*data.value.get()).assume_init_ref()
     }
 
     #[inline]
@@ -434,6 +450,138 @@ impl<T> Queue<T> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Peek the head value.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure single-consumer access and that no pop/bulk_pop runs
+    /// while the returned reference is held.
+    unsafe fn peek_unchecked(&self) -> Option<&T> {
+        let pop_index = unsafe { self.head.index.unsync_load() };
+        let push_index = self.push_index();
+        if pop_index >= push_index {
+            return None;
+        }
+
+        let head = unsafe { &*self.head.block.unsync_load() };
+        Some(unsafe { head.peek(pop_index & BLOCK_MASK) })
+    }
+}
+
+/// The producing half of a split [`Queue`]. It is cloneable, `Send`, and
+/// `Sync` for `T: Send`, so multiple producers can share it and push safely.
+pub struct Sender<T> {
+    queue: Arc<Queue<T>>,
+}
+
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Self {
+        Sender {
+            queue: self.queue.clone(),
+        }
+    }
+}
+
+/// The consuming half of a split [`Queue`]. It is `Send` but not `Sync`.
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<may_queue::mpsc::Receiver<i32>>();
+/// ```
+pub struct Receiver<T> {
+    queue: Arc<Queue<T>>,
+    _not_sync: PhantomData<Cell<()>>,
+}
+
+impl<T> Sender<T> {
+    /// Push a value to the queue.
+    pub fn push(&self, v: T) {
+        self.queue.push(v)
+    }
+
+    /// The number of elements in the queue, approximate under concurrency.
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Check if the queue is empty, approximate under concurrency.
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
+impl<T> Receiver<T> {
+    /// Pop a value from the queue.
+    pub fn pop(&mut self) -> Option<T> {
+        // SAFETY: `Receiver` is `!Sync` and `&mut self` makes this the sole
+        // consumer.
+        unsafe { self.queue.pop() }
+    }
+
+    /// Pop all the currently available values, up to one block's worth.
+    ///
+    /// The returned `SmallVec` stores up to `BLOCK_SIZE` values inline, so
+    /// calling this with a large `T` on a small stack can use
+    /// `size_of::<T>() * BLOCK_SIZE` bytes of stack.
+    pub fn bulk_pop(&mut self) -> SmallVec<[T; BLOCK_SIZE]> {
+        // SAFETY: `Receiver` is `!Sync` and `&mut self` makes this the sole
+        // consumer.
+        unsafe { self.queue.bulk_pop() }
+    }
+
+    /// Peek at the head value without popping it.
+    ///
+    /// The returned reference borrows `self`, so `pop`/`bulk_pop` cannot run
+    /// while it is alive.
+    ///
+    /// ```compile_fail
+    /// use may_queue::mpsc::channel;
+    ///
+    /// let (tx, mut rx) = channel::<i32>();
+    /// tx.push(1);
+    /// let v = rx.peek();
+    /// let _ = rx.pop();
+    /// assert!(v.is_some());
+    /// ```
+    pub fn peek(&self) -> Option<&T> {
+        // SAFETY: `Receiver` is `!Sync`, and `pop`/`bulk_pop` require `&mut
+        // self`, so no consumer mutation can run while the borrow is alive.
+        // The producer only writes tail slots and cannot free the head block.
+        unsafe { self.queue.peek_unchecked() }
+    }
+
+    /// The number of elements in the queue, approximate under concurrency.
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Check if the queue is empty, approximate under concurrency.
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
+impl<T> Queue<T> {
+    /// Split the queue into a multi-producer [`Sender`] and a single-consumer
+    /// [`Receiver`].
+    pub fn split(self) -> (Sender<T>, Receiver<T>) {
+        let queue = Arc::new(self);
+        (
+            Sender {
+                queue: queue.clone(),
+            },
+            Receiver {
+                queue,
+                _not_sync: PhantomData,
+            },
+        )
+    }
+}
+
+/// Create a new multi-producer, single-consumer channel.
+pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
+    Queue::new().split()
 }
 
 impl<T> Default for Queue<T> {
@@ -463,6 +611,87 @@ impl<T> Drop for Queue<T> {
             let _unused_block = unsafe { Box::from_raw(next_next) };
         }
         self.swap_and_free_old_block(ptr::null_mut());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn split_traits() {
+        fn is_send<S: Send>() {}
+        fn is_sync<S: Sync>() {}
+        fn is_clone<S: Clone>() {}
+        is_send::<Sender<usize>>();
+        is_sync::<Sender<usize>>();
+        is_clone::<Sender<usize>>();
+        is_send::<Receiver<usize>>();
+        // `T: Send` is enough even when `T` is `!Sync`
+        is_send::<Sender<std::cell::Cell<u8>>>();
+        is_sync::<Sender<std::cell::Cell<u8>>>();
+        is_send::<Receiver<std::cell::Cell<u8>>>();
+    }
+
+    #[test]
+    fn split_multi_producer() {
+        let (tx, mut rx) = channel::<usize>();
+        let tx2 = tx.clone();
+        let h1 = thread::spawn(move || {
+            for i in 0..500usize {
+                tx.push(i);
+            }
+        });
+        let h2 = thread::spawn(move || {
+            for i in 500..1000usize {
+                tx2.push(i);
+            }
+        });
+
+        let mut count = 0;
+        let mut sum = 0;
+        while count < 1000 {
+            if let Some(v) = rx.pop() {
+                assert!(v < 1000);
+                count += 1;
+                sum += v;
+            }
+        }
+        h1.join().unwrap();
+        h2.join().unwrap();
+        assert_eq!(sum, (0..1000).sum::<usize>());
+    }
+
+    #[test]
+    fn receiver_peek() {
+        let (tx, mut rx) = channel::<usize>();
+        assert_eq!(rx.peek(), None);
+        tx.push(7);
+        assert_eq!(rx.peek(), Some(&7));
+        assert_eq!(rx.peek(), Some(&7));
+        assert_eq!(rx.pop(), Some(7));
+        assert_eq!(rx.peek(), None);
+    }
+
+    #[test]
+    fn receiver_bulk_pop() {
+        let (tx, mut rx) = channel::<usize>();
+        let total = BLOCK_SIZE + 3;
+        for i in 0..total {
+            tx.push(i);
+        }
+        let v = rx.bulk_pop();
+        assert_eq!(v.len(), BLOCK_SIZE);
+        for (i, item) in v.iter().enumerate() {
+            assert_eq!(*item, i);
+        }
+        let v = rx.bulk_pop();
+        assert_eq!(
+            v.iter().copied().collect::<Vec<_>>(),
+            (BLOCK_SIZE..total).collect::<Vec<_>>()
+        );
+        assert!(rx.bulk_pop().is_empty());
     }
 }
 
