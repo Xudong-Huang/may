@@ -394,6 +394,91 @@ impl<T> Drop for Queue<T> {
     }
 }
 
+/// The producing half of a split [`Queue`]. It is `Send` and `Sync` for
+/// `T: Send` but neither cloneable nor usable for concurrent pushes: `push`
+/// requires `&mut self`.
+pub struct Sender<T> {
+    queue: Arc<Queue<T>>,
+}
+
+/// The consuming half of a split [`Queue`]. It is cloneable and may be used
+/// from many threads concurrently.
+pub struct Receiver<T> {
+    queue: Arc<Queue<T>>,
+}
+
+impl<T> Clone for Receiver<T> {
+    fn clone(&self) -> Self {
+        Receiver {
+            queue: self.queue.clone(),
+        }
+    }
+}
+
+impl<T> Sender<T> {
+    /// Push a value to the queue.
+    pub fn push(&mut self, v: T) {
+        // SAFETY: `Sender` is not cloneable and `&mut self` guarantees a
+        // single producer at a time.
+        unsafe { self.queue.push(v) }
+    }
+
+    /// The number of elements in the queue, approximate under concurrency.
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Check if the queue is empty, approximate under concurrency.
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
+impl<T> Receiver<T> {
+    /// Pop a value from the queue.
+    pub fn pop(&self) -> Option<T> {
+        self.queue.pop()
+    }
+
+    /// Pop all the currently available values, up to one block's worth.
+    ///
+    /// The returned `SmallVec` stores up to `BLOCK_SIZE` values inline, so
+    /// calling this with a large `T` on a small stack can use
+    /// `size_of::<T>() * BLOCK_SIZE` bytes of stack.
+    pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+        self.queue.bulk_pop()
+    }
+
+    /// The number of elements in the queue, approximate under concurrency.
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Check if the queue is empty, approximate under concurrency.
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
+impl<T> Queue<T> {
+    /// Split the queue into a single-producer [`Sender`] and a cloneable
+    /// multi-consumer [`Receiver`].
+    pub fn split(self) -> (Sender<T>, Receiver<T>) {
+        let queue = Arc::new(self);
+        (
+            Sender {
+                queue: queue.clone(),
+            },
+            Receiver { queue },
+        )
+    }
+}
+
+/// Create a new single-producer, multi-consumer channel.
+pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
+    Queue::new().split()
+}
+
 /// Create a new local run-queue
 pub fn local<T: 'static>() -> (Steal<T>, Local<T>) {
     let inner = Arc::new(Queue::new());
@@ -549,6 +634,72 @@ mod tests {
         assert_eq!(dropped.load(Ordering::Relaxed), BLOCK_SIZE);
         drop(q);
         assert_eq!(dropped.load(Ordering::Relaxed), 100);
+    }
+
+    #[test]
+    fn split_traits() {
+        fn is_send<S: Send>() {}
+        fn is_sync<S: Sync>() {}
+        fn is_clone<S: Clone>() {}
+        is_send::<Sender<usize>>();
+        is_sync::<Sender<usize>>();
+        is_clone::<Receiver<usize>>();
+        is_send::<Receiver<usize>>();
+        is_sync::<Receiver<usize>>();
+        // `T: Send` is enough even when `T` is `!Sync`
+        is_send::<Sender<std::cell::Cell<u8>>>();
+        is_sync::<Sender<std::cell::Cell<u8>>>();
+        is_clone::<Receiver<std::cell::Cell<u8>>>();
+        is_send::<Receiver<std::cell::Cell<u8>>>();
+        is_sync::<Receiver<std::cell::Cell<u8>>>();
+    }
+
+    #[test]
+    fn split_bulk_pop() {
+        let (mut tx, rx) = channel::<usize>();
+        for i in 0..100 {
+            tx.push(i);
+        }
+        let mut got = Vec::new();
+        loop {
+            let v = rx.bulk_pop();
+            if v.is_empty() {
+                break;
+            }
+            assert!(v.len() <= BLOCK_SIZE);
+            got.extend(v);
+        }
+        assert_eq!(got, (0..100).collect::<Vec<_>>());
+        assert!(rx.is_empty());
+        assert_eq!(rx.len(), 0);
+    }
+
+    #[test]
+    fn split_multi_consumer() {
+        let (mut tx, rx) = channel::<usize>();
+        let total = if cfg!(miri) { 200 } else { 10_000 };
+        for i in 0..total {
+            tx.push(i);
+        }
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let rx = rx.clone();
+            handles.push(thread::spawn(move || {
+                let mut sum = 0usize;
+                while let Some(v) = rx.pop() {
+                    sum += v;
+                }
+                sum
+            }));
+        }
+
+        let mut sum = 0usize;
+        for h in handles {
+            sum += h.join().unwrap();
+        }
+        assert_eq!(sum, (0..total).sum::<usize>());
+        assert!(rx.is_empty());
     }
 
     #[test]
