@@ -1,5 +1,6 @@
 ## Unreleased
 
+* make `spmc::Queue::len` safe: epoch-pin both snapshot blocks while reading their start indices and document that the result is approximate under concurrency
 * defer `spmc` block deallocation through epoch-based reclamation (`crossbeam-epoch`) so a block address cannot be reused while a consumer still holds a stale head/tail snapshot, fixing the head pointer ABA race
 * mark `spmc::Queue::push` unsafe and document its single-producer requirement; `Local::push_back` remains the safe entry point
 * pack the `spmc` queue tail position into a single atomic block pointer plus slot index (mirroring `head`), removing the split `tail.index`/`tail.block` state and the 10ms post-CAS sleep loops in `pop`/`bulk_pop`

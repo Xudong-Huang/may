@@ -381,23 +381,20 @@ impl<T> Queue<T> {
         }
     }
 
-    /// get the size of queue
+    /// Get an approximate number of elements in the queue.
     ///
-    /// # Safety
-    ///
-    /// this function is unsafe because it's possible that the block is destroyed
-    /// and the rare cases that the pop index is bigger than the push index may cause
-    /// return a wrong length
-    pub unsafe fn len(&self) -> usize {
+    /// The head and tail snapshots are not taken atomically, so under
+    /// concurrent access the returned value may overestimate the length
+    /// (e.g. include elements popped between the two loads), but it never
+    /// underflows. Both snapshot blocks are kept alive by a pinned epoch
+    /// guard while their start indices are read.
+    pub fn len(&self) -> usize {
         // keep both snapshot blocks alive until both are dereferenced
         let _guard = epoch::pin();
         let head = self.head.0.load(Ordering::Acquire);
         let head = head.map_addr(|a| a & !(1 << 63));
         let (block, id) = BlockPtr::unpack(head);
         let block = unsafe { &*block };
-        // it's unsafe to deref the block, because it could be a destroyed one
-        // we'd better use AtomicUsize index to calc the length
-        // both the tail and head are just shadows of the real tail and head
         let block_start = block.start.load(Ordering::Relaxed);
         let pop_index = block_start + id;
 
@@ -405,7 +402,7 @@ impl<T> Queue<T> {
         let (tail_block, tail_id) = BlockPtr::unpack(tail);
         let tail_block = unsafe { &*tail_block };
         let push_index = tail_block.start.load(Ordering::Relaxed) + tail_id;
-        push_index.wrapping_sub(pop_index)
+        push_index.saturating_sub(pop_index)
     }
 
     /// if the queue is empty
@@ -562,7 +559,7 @@ mod test {
             // SAFETY: single-threaded test
             unsafe { q.push(i) };
         }
-        assert_eq!(unsafe { q.len() }, 100);
+        assert_eq!(q.len(), 100);
         println!("{q:?}");
 
         for i in 0..100 {
