@@ -231,16 +231,13 @@ impl<T> Queue<T> {
         self.tail.index.store(new_index, Ordering::Release);
     }
 
-    /// Call `f` with the head value.
+    /// Peek the head value.
     ///
     /// # Safety
     ///
-    /// The caller must ensure no reentrant or concurrent mutation of the head
-    /// position while `f` runs.
-    unsafe fn peek_with_unchecked<F, R>(&self, f: F) -> Option<R>
-    where
-        F: FnOnce(&T) -> R,
-    {
+    /// Caller must ensure single-consumer access and that no pop/bulk_pop runs
+    /// while the returned reference is held.
+    unsafe fn peek_unchecked(&self) -> Option<&T> {
         let index = unsafe { self.head.index.unsync_load() };
         let push_index = self.tail.index.load(Ordering::Acquire);
         if index == push_index {
@@ -248,8 +245,7 @@ impl<T> Queue<T> {
         }
 
         let head = unsafe { &*self.head.block.unsync_load() };
-        let value = unsafe { head.peek(index) };
-        Some(f(value))
+        Some(unsafe { head.peek(index) })
     }
 
     /// pop from the queue, if it's empty return None
@@ -387,19 +383,26 @@ impl<T> Sender<T> {
 }
 
 impl<T> Receiver<T> {
-    /// Call `f` with the head value without popping it.
+    /// Peek at the head value without popping it.
     ///
-    /// Returns `None` if the queue is empty. The value is not taken out, and
-    /// the producer may continue pushing to the tail while `f` runs.
-    pub fn peek_with<F, R>(&self, f: F) -> Option<R>
-    where
-        F: FnOnce(&T) -> R,
-    {
-        // SAFETY: `Receiver` is `!Sync`, and every mutating method
-        // (`pop`/`bulk_pop`) requires `&mut self`, so `f` cannot reenter a
-        // mutating operation. The producer only writes tail slots and cannot
-        // reclaim the head block while the head index is unchanged.
-        unsafe { self.queue.peek_with_unchecked(f) }
+    /// The returned reference borrows `self`, so `pop`/`bulk_pop` cannot run
+    /// while it is alive. The producer may continue pushing to the tail.
+    ///
+    /// ```compile_fail
+    /// use may_queue::spsc::channel;
+    ///
+    /// let (mut tx, mut rx) = channel::<i32>();
+    /// tx.push(1);
+    /// let v = rx.peek();
+    /// let _ = rx.pop();
+    /// assert!(v.is_some());
+    /// ```
+    pub fn peek(&self) -> Option<&T> {
+        // SAFETY: `Receiver` is `!Sync`, and `pop`/`bulk_pop` require `&mut
+        // self`, so no consumer mutation can run while the borrow is alive.
+        // The producer only writes tail slots and cannot reclaim the head
+        // block while the head index is unchanged.
+        unsafe { self.queue.peek_unchecked() }
     }
 
     /// pop a value from the queue
@@ -525,13 +528,14 @@ mod tests {
     }
 
     #[test]
-    fn receiver_peek_with() {
+    fn receiver_peek() {
         let (mut tx, mut rx) = Queue::new().split();
-        assert_eq!(rx.peek_with(|v| *v), None);
+        assert_eq!(rx.peek(), None);
         tx.push(7);
-        assert_eq!(rx.peek_with(|v| *v), Some(7));
+        assert_eq!(rx.peek(), Some(&7));
+        assert_eq!(rx.peek(), Some(&7));
         assert_eq!(rx.pop(), Some(7));
-        assert_eq!(rx.peek_with(|v| *v), None);
+        assert_eq!(rx.peek(), None);
     }
 
     #[test]
