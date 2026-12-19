@@ -17,14 +17,15 @@ pub const BLOCK_MASK: usize = BLOCK_SIZE - 1;
 // block shift
 pub const BLOCK_SHIFT: usize = 5;
 
-// number of block pointers per block table chunk; kept small under miri so
-// the tests exercise chunk allocation and reclamation
-#[cfg(not(miri))]
-const CHUNK_SHIFT: usize = 8;
-#[cfg(miri)]
-const CHUNK_SHIFT: usize = 3;
-const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
-const CHUNK_MASK: usize = CHUNK_SIZE - 1;
+/// High bit of `Head::index` used while a consumer moves the head pointer to
+/// the next block. It prevents other consumers from reserving slots until the
+/// block pointer is updated.
+const HEAD_SWITCH: usize = 1 << 63;
+
+const _: () = assert!(
+    usize::BITS >= 64,
+    "spmc head index uses bit 63 as the block switch flag"
+);
 
 /// A slot in a block.
 struct Slot<T> {
@@ -39,6 +40,7 @@ struct Slot<T> {
 struct BlockNode<T> {
     data: [Slot<T>; BLOCK_SIZE],
     used: AtomicUsize,
+    next: AtomicPtr<BlockNode<T>>,
 }
 
 /// we don't implement the block node Drop trait
@@ -109,34 +111,15 @@ impl<T> BlockNode<T> {
     }
 }
 
-/// A chunk in the block pointer table. Chunks are allocated by the producer
-/// and freed by the consumer that releases the last live block in the chunk.
-struct Chunk<T> {
-    entries: [AtomicPtr<BlockNode<T>>; CHUNK_SIZE],
-    live: AtomicUsize,
-}
-
-impl<T> Chunk<T> {
-    /// Allocate the chunk directly on the heap without touching the stack.
-    fn new() -> *mut Chunk<T> {
-        unsafe {
-            let layout = std::alloc::Layout::new::<Chunk<T>>();
-            let ptr = std::alloc::alloc_zeroed(layout).cast::<Chunk<T>>();
-            if ptr.is_null() {
-                std::alloc::handle_alloc_error(layout);
-            }
-            ptr::addr_of_mut!((*ptr).live).write(AtomicUsize::new(0));
-            ptr
-        }
-    }
-}
-
-/// Root of the block pointer table. It grows by doubling and keeps older
-/// roots alive in a chain until the queue is dropped, because readers may
-/// still be indexing a previous root.
-struct Root<T> {
-    older: *mut Root<T>,
-    chunks: Vec<AtomicPtr<Chunk<T>>>,
+/// Consumer position. `index` is monotonic and is the only field used in the
+/// reservation CAS, so pointer reuse cannot cause ABA. `block` is a hint
+/// pointing to the block containing `index`; it is updated under `HEAD_SWITCH`.
+#[derive(Debug)]
+struct Head<T> {
+    /// Global index of the next pop (bit 63 is `HEAD_SWITCH` while moving).
+    index: AtomicUsize,
+    /// Block containing the next pop index.
+    block: AtomicPtr<BlockNode<T>>,
 }
 
 /// Producer position. Only the single producer reads or writes `block`, and
@@ -153,15 +136,12 @@ struct Tail<T> {
 #[derive(Debug)]
 pub struct Queue<T> {
     // ----------------------------------------
-    // next pop index
-    head: CachePadded<AtomicUsize>,
+    // use for pop
+    head: CachePadded<Head<T>>,
 
     // -----------------------------------------
     // use for push
     tail: CachePadded<Tail<T>>,
-
-    // block pointer table indexed by block number
-    blocks: CachePadded<AtomicPtr<Root<T>>>,
 
     /// Indicates that dropping a `Queue<T>` may drop values of type `T`.
     _marker: PhantomData<T>,
@@ -174,94 +154,18 @@ impl<T> Queue<T> {
     /// create an spmc queue
     pub fn new() -> Self {
         let init_block = BlockNode::<T>::new();
-        let chunk = Chunk::<T>::new();
-        unsafe {
-            (*chunk).entries[0].store(init_block, Ordering::Relaxed);
-            (*chunk).live.store(1, Ordering::Relaxed);
-        }
-        let root = Box::into_raw(Box::new(Root {
-            older: ptr::null_mut(),
-            chunks: vec![AtomicPtr::new(chunk)],
-        }));
         Queue {
-            head: AtomicUsize::new(0).into(),
+            head: Head {
+                index: AtomicUsize::new(0),
+                block: AtomicPtr::new(init_block),
+            }
+            .into(),
             tail: Tail {
                 index: AtomicUsize::new(0),
                 block: AtomicPtr::new(init_block),
             }
             .into(),
-            blocks: AtomicPtr::new(root).into(),
             _marker: PhantomData,
-        }
-    }
-
-    /// Publish a newly allocated block at `block_num`.
-    ///
-    /// Only the producer calls this, and it must do so before the tail index
-    /// is advanced past the block's first slot.
-    fn publish_block(&self, block_num: usize, block: *mut BlockNode<T>) {
-        let chunk_idx = block_num >> CHUNK_SHIFT;
-        let offset = block_num & CHUNK_MASK;
-        let mut root_ptr = self.blocks.load(Ordering::Relaxed);
-        let mut root = unsafe { &*root_ptr };
-        if chunk_idx >= root.chunks.len() {
-            let mut new_len = root.chunks.len().max(1);
-            while chunk_idx >= new_len {
-                new_len *= 2;
-            }
-            let mut chunks = Vec::with_capacity(new_len);
-            for i in 0..new_len {
-                let ptr = if i < root.chunks.len() {
-                    root.chunks[i].load(Ordering::Relaxed)
-                } else {
-                    ptr::null_mut()
-                };
-                chunks.push(AtomicPtr::new(ptr));
-            }
-            let new_root = Box::into_raw(Box::new(Root {
-                older: root_ptr,
-                chunks,
-            }));
-            self.blocks.store(new_root, Ordering::Release);
-            root_ptr = new_root;
-            root = unsafe { &*root_ptr };
-        }
-
-        let mut chunk_ptr = root.chunks[chunk_idx].load(Ordering::Relaxed);
-        if chunk_ptr.is_null() {
-            chunk_ptr = Chunk::<T>::new();
-            root.chunks[chunk_idx].store(chunk_ptr, Ordering::Release);
-        }
-        let chunk = unsafe { &*chunk_ptr };
-        chunk.entries[offset].store(block, Ordering::Release);
-        chunk.live.fetch_add(1, Ordering::Release);
-    }
-
-    /// Look up the block and chunk containing slot `index`.
-    ///
-    /// Only valid after `index` has been reserved by advancing the head index,
-    /// which keeps the block (and therefore its chunk) alive.
-    #[inline]
-    fn lookup_block(&self, index: usize) -> (*mut BlockNode<T>, *mut Chunk<T>) {
-        let block_num = index >> BLOCK_SHIFT;
-        let chunk_idx = block_num >> CHUNK_SHIFT;
-        let offset = block_num & CHUNK_MASK;
-        let root = self.blocks.load(Ordering::Acquire);
-        let root = unsafe { &*root };
-        let chunk_ptr = root.chunks[chunk_idx].load(Ordering::Acquire);
-        let chunk = unsafe { &*chunk_ptr };
-        let block = chunk.entries[offset].load(Ordering::Acquire);
-        (block, chunk_ptr)
-    }
-
-    /// Release a fully read block and its chunk if this was the last live block.
-    #[inline]
-    fn release_block(block: *mut BlockNode<T>, chunk: *mut Chunk<T>) {
-        unsafe {
-            let _unused_block = Box::from_raw(block);
-            if (*chunk).live.fetch_sub(1, Ordering::AcqRel) == 1 {
-                let _unused_chunk = Box::from_raw(chunk);
-            }
         }
     }
 
@@ -290,9 +194,8 @@ impl<T> Queue<T> {
         if new_index & BLOCK_MASK == 0 {
             // alloc new block node if the tail is full
             let new_block = BlockNode::new();
-            // publish the new block in the table before the tail index moves
-            // into it
-            self.publish_block(new_index >> BLOCK_SHIFT, new_block);
+            // publish the next block before the tail index moves into it
+            block.next.store(new_block, Ordering::Release);
             self.tail.block.store(new_block, Ordering::Relaxed);
         }
 
@@ -303,24 +206,42 @@ impl<T> Queue<T> {
     /// pop from the queue, if it's empty return None
     pub fn pop(&self) -> Option<T> {
         let backoff = Backoff::new();
-        let mut head_index = self.head.load(Ordering::Acquire);
+        let mut head_index = self.head.index.load(Ordering::Acquire);
         let mut tail_index = self.tail.index.load(Ordering::Acquire);
         loop {
+            if head_index & HEAD_SWITCH != 0 {
+                backoff.snooze();
+                head_index = self.head.index.load(Ordering::Acquire);
+                tail_index = self.tail.index.load(Ordering::Acquire);
+                continue;
+            }
             if head_index >= tail_index {
                 return None;
             }
-            match self.head.compare_exchange_weak(
+            let block_ptr = self.head.block.load(Ordering::Acquire);
+            let id = head_index & BLOCK_MASK;
+            let new_index = head_index + 1;
+            let target = if id == BLOCK_MASK {
+                new_index | HEAD_SWITCH
+            } else {
+                new_index
+            };
+            match self.head.index.compare_exchange_weak(
                 head_index,
-                head_index + 1,
+                target,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    let (block_ptr, chunk_ptr) = self.lookup_block(head_index);
                     let block = unsafe { &*block_ptr };
-                    let v = block.get(head_index & BLOCK_MASK);
+                    if id == BLOCK_MASK {
+                        let next = block.next.load(Ordering::Acquire);
+                        self.head.block.store(next, Ordering::Relaxed);
+                        self.head.index.store(new_index, Ordering::Release);
+                    }
+                    let v = block.get(id);
                     if block.mark_slots_read(1) {
-                        Self::release_block(block_ptr, chunk_ptr);
+                        let _unused_block = unsafe { Box::from_raw(block_ptr) };
                     }
                     return Some(v);
                 }
@@ -338,23 +259,40 @@ impl<T> Queue<T> {
         // local pop only runs on the producer thread, so the tail is not changed
         let tail_index = unsafe { self.tail.index.unsync_load() };
         let backoff = Backoff::new();
-        let mut head_index = self.head.load(Ordering::Acquire);
+        let mut head_index = self.head.index.load(Ordering::Acquire);
         loop {
+            if head_index & HEAD_SWITCH != 0 {
+                backoff.snooze();
+                head_index = self.head.index.load(Ordering::Acquire);
+                continue;
+            }
             if head_index >= tail_index {
                 return None;
             }
-            match self.head.compare_exchange_weak(
+            let block_ptr = self.head.block.load(Ordering::Acquire);
+            let id = head_index & BLOCK_MASK;
+            let new_index = head_index + 1;
+            let target = if id == BLOCK_MASK {
+                new_index | HEAD_SWITCH
+            } else {
+                new_index
+            };
+            match self.head.index.compare_exchange_weak(
                 head_index,
-                head_index + 1,
+                target,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    let (block_ptr, chunk_ptr) = self.lookup_block(head_index);
                     let block = unsafe { &*block_ptr };
-                    let v = block.get(head_index & BLOCK_MASK);
+                    if id == BLOCK_MASK {
+                        let next = block.next.load(Ordering::Acquire);
+                        self.head.block.store(next, Ordering::Relaxed);
+                        self.head.index.store(new_index, Ordering::Release);
+                    }
+                    let v = block.get(id);
                     if block.mark_slots_read(1) {
-                        Self::release_block(block_ptr, chunk_ptr);
+                        let _unused_block = unsafe { Box::from_raw(block_ptr) };
                     }
                     return Some(v);
                 }
@@ -370,28 +308,45 @@ impl<T> Queue<T> {
     /// queue is empty. The batch never crosses a block boundary.
     pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         let backoff = Backoff::new();
-        let mut head_index = self.head.load(Ordering::Acquire);
+        let mut head_index = self.head.index.load(Ordering::Acquire);
         let mut tail_index = self.tail.index.load(Ordering::Acquire);
         loop {
+            if head_index & HEAD_SWITCH != 0 {
+                backoff.snooze();
+                head_index = self.head.index.load(Ordering::Acquire);
+                tail_index = self.tail.index.load(Ordering::Acquire);
+                continue;
+            }
             if head_index >= tail_index {
                 return SmallVec::new();
             }
 
+            let block_ptr = self.head.block.load(Ordering::Acquire);
             let block_start = head_index & !BLOCK_MASK;
             let end = std::cmp::min(block_start + BLOCK_SIZE, tail_index);
             let len = end - head_index;
-            match self.head.compare_exchange_weak(
+            let crossing = end == block_start + BLOCK_SIZE;
+            let target = if crossing {
+                end | HEAD_SWITCH
+            } else {
+                end
+            };
+            match self.head.index.compare_exchange_weak(
                 head_index,
-                end,
+                target,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    let (block_ptr, chunk_ptr) = self.lookup_block(head_index);
                     let block = unsafe { &*block_ptr };
+                    if crossing {
+                        let next = block.next.load(Ordering::Acquire);
+                        self.head.block.store(next, Ordering::Relaxed);
+                        self.head.index.store(end, Ordering::Release);
+                    }
                     let value = block.copy_to_bulk(head_index, end);
                     if block.mark_slots_read(len) {
-                        Self::release_block(block_ptr, chunk_ptr);
+                        let _unused_block = unsafe { Box::from_raw(block_ptr) };
                     }
                     return value;
                 }
@@ -411,14 +366,14 @@ impl<T> Queue<T> {
     /// (e.g. include elements popped between the two loads), but it never
     /// underflows.
     pub fn len(&self) -> usize {
-        let head_index = self.head.load(Ordering::Acquire);
+        let head_index = self.head.index.load(Ordering::Acquire) & !HEAD_SWITCH;
         let tail_index = self.tail.index.load(Ordering::Acquire);
         tail_index.saturating_sub(head_index)
     }
 
     /// if the queue is empty
     pub fn is_empty(&self) -> bool {
-        let head_index = self.head.load(Ordering::Acquire);
+        let head_index = self.head.index.load(Ordering::Acquire) & !HEAD_SWITCH;
         let tail_index = self.tail.index.load(Ordering::Acquire);
         head_index >= tail_index
     }
@@ -437,28 +392,14 @@ impl<T> Drop for Queue<T> {
         // INLINE on the dropping stack - for a large T that alone can
         // overflow a small coroutine stack. pop() moves one T at a time.
         while self.pop().is_some() {}
-        let head_index = self.head.load(Ordering::Acquire);
+        let head_index = self.head.index.load(Ordering::Acquire) & !HEAD_SWITCH;
         let tail_index = self.tail.index.load(Ordering::Acquire);
         assert_eq!(head_index, tail_index);
 
-        // The last block may still have unpushed slots, so pop never released
-        // it. Free it and its chunk here, then release the root chain.
-        let block = self.tail.block.load(Ordering::Relaxed);
-        let (table_block, chunk) = self.lookup_block(tail_index);
-        assert_eq!(block, table_block);
-        unsafe {
-            let _unused_block = Box::from_raw(block);
-            if (*chunk).live.fetch_sub(1, Ordering::AcqRel) == 1 {
-                let _unused_chunk = Box::from_raw(chunk);
-            }
-        }
-        let mut root = self.blocks.load(Ordering::Relaxed);
-        while !root.is_null() {
-            let root_box = unsafe { Box::from_raw(root) };
-            let older = root_box.older;
-            drop(root_box);
-            root = older;
-        }
+        let block = self.head.block.load(Ordering::Relaxed);
+        let tail_block = self.tail.block.load(Ordering::Relaxed);
+        assert_eq!(block, tail_block);
+        let _unused_block = unsafe { Box::from_raw(block) };
     }
 }
 
