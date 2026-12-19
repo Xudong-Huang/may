@@ -14,6 +14,7 @@ build = "build.rs"
 [dependencies]
 smallvec = "1"
 crossbeam-utils = "0.8"
+crossbeam-epoch = "0.9"
 
 [dev-dependencies]
 crossbeam-queue = "0.3"

@@ -1,3 +1,4 @@
+use crossbeam_epoch::{self as epoch, Shared};
 use crossbeam_utils::{Backoff, CachePadded};
 use smallvec::SmallVec;
 
@@ -193,6 +194,8 @@ impl<T> Queue<T> {
 
     /// pop from the queue, if it's empty return None
     pub fn pop(&self) -> Option<T> {
+        // keep blocks reachable from our snapshot alive until we are done
+        let guard = epoch::pin();
         let backoff = Backoff::new();
         let mut head = self.head.0.load(Ordering::Acquire);
         let mut tail = self.tail.0.load(Ordering::Acquire);
@@ -232,8 +235,12 @@ impl<T> Queue<T> {
                     let v = block.get(id);
 
                     if block.mark_slots_read(1) {
-                        // we need to free the old block
-                        let _unused_block = unsafe { Box::from_raw(block_ptr) };
+                        // SAFETY: all slots are read; other threads that may
+                        // still hold a snapshot pointer to this block are
+                        // pinned, so defer the free until they unpin
+                        unsafe {
+                            guard.defer_destroy(Shared::from(block_ptr as *const _));
+                        }
                     }
                     return Some(v);
                 }
@@ -248,6 +255,8 @@ impl<T> Queue<T> {
 
     /// pop from the queue, if it's empty return None
     fn local_pop(&self) -> Option<T> {
+        // keep blocks reachable from our snapshot alive until we are done
+        let guard = epoch::pin();
         let backoff = Backoff::new();
         let mut head = self.head.0.load(Ordering::Acquire);
         // local pop only runs on the producer thread, so the tail is not changed
@@ -289,8 +298,12 @@ impl<T> Queue<T> {
                     let v = block.get(id);
 
                     if block.mark_slots_read(1) {
-                        // we need to free the old block
-                        let _unused_block = unsafe { Box::from_raw(block_ptr) };
+                        // SAFETY: all slots are read; other threads that may
+                        // still hold a snapshot pointer to this block are
+                        // pinned, so defer the free until they unpin
+                        unsafe {
+                            guard.defer_destroy(Shared::from(block_ptr as *const _));
+                        }
                     }
                     return Some(v);
                 }
@@ -304,6 +317,8 @@ impl<T> Queue<T> {
 
     /// pop from the queue, if it's empty return None
     pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+        // keep blocks reachable from our snapshot alive until we are done
+        let guard = epoch::pin();
         let mut head = self.head.0.load(Ordering::Acquire);
         let mut tail = self.tail.0.load(Ordering::Acquire);
 
@@ -349,8 +364,12 @@ impl<T> Queue<T> {
                     let value = block.copy_to_bulk(pop_index, pop_index + len);
 
                     if block.mark_slots_read(len) {
-                        // we need to free the old block
-                        let _unused_block = unsafe { Box::from_raw(block_ptr) };
+                        // SAFETY: all slots are read; other threads that may
+                        // still hold a snapshot pointer to this block are
+                        // pinned, so defer the free until they unpin
+                        unsafe {
+                            guard.defer_destroy(Shared::from(block_ptr as *const _));
+                        }
                     }
                     return value;
                 }
@@ -370,6 +389,8 @@ impl<T> Queue<T> {
     /// and the rare cases that the pop index is bigger than the push index may cause
     /// return a wrong length
     pub unsafe fn len(&self) -> usize {
+        // keep both snapshot blocks alive until both are dereferenced
+        let _guard = epoch::pin();
         let head = self.head.0.load(Ordering::Acquire);
         let head = head.map_addr(|a| a & !(1 << 63));
         let (block, id) = BlockPtr::unpack(head);
