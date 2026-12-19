@@ -467,6 +467,8 @@ impl<T> Drop for Queue<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     /// Create a queue whose head and tail are positioned at the last block
     /// boundary before `usize::MAX`, so a few pushes cross the wrap point.
@@ -504,6 +506,17 @@ mod tests {
             }
         }
         h.join().unwrap();
+    }
+
+    #[test]
+    fn spsc_peek() {
+        let q = Queue::new();
+        assert_eq!(unsafe { q.peek() }, None);
+        q.push(1);
+        assert_eq!(unsafe { q.peek() }, Some(&1));
+        let v = q.pop();
+        assert_eq!(v, Some(1));
+        assert_eq!(unsafe { q.peek() }, None);
     }
 
     #[test]
@@ -580,6 +593,30 @@ mod tests {
         assert_eq!(q.pop(), None);
         assert_eq!(q.len(), 0);
     }
+
+    #[test]
+    fn drop_all_values() {
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let total = BLOCK_SIZE * 3 + 5;
+        let q = Queue::new();
+        for _ in 0..total {
+            q.push(Counted(dropped.clone()));
+        }
+        // Pop across a block boundary before dropping so the drop walk has to
+        // handle both consumed and unconsumed blocks.
+        for _ in 0..(BLOCK_SIZE + 3) {
+            assert!(q.pop().is_some());
+        }
+        drop(q);
+        assert_eq!(dropped.load(Ordering::Relaxed), total);
+    }
 }
 
 #[cfg(all(nightly, test))]
@@ -589,17 +626,6 @@ mod bench {
 
     use super::*;
     use std::thread;
-
-    #[test]
-    fn spsc_peek() {
-        let q = Queue::new();
-        assert_eq!(unsafe { q.peek() }, None);
-        q.push(1);
-        assert_eq!(unsafe { q.peek() }, Some(&1));
-        let v = q.pop();
-        assert_eq!(v, Some(1));
-        assert_eq!(unsafe { q.peek() }, None);
-    }
 
     #[bench]
     fn bulk_pop_1p1c_bench(b: &mut Bencher) {

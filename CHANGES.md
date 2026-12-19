@@ -1,5 +1,6 @@
 ## Unreleased
 
+* add stable `spsc` tests for `peek` and for dropping a non-empty queue across blocks
 * handle `usize` index wrap in `spsc::Queue::bulk_pop` without overflow or underflow, and add wrap tests for `pop` and `bulk_pop`
 * cache-pad the `spsc` head position so consumer head updates do not false-share with the producer-only `inner_cache` fields
 * remove the redundant release fence from `spsc` pushes; the release store on `tail.index` already publishes the slot write
