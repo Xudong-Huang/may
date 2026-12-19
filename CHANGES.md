@@ -1,5 +1,6 @@
 ## Unreleased
 
+* mark `spmc::Queue::push` unsafe and document its single-producer requirement; `Local::push_back` remains the safe entry point
 * pack the `spmc` queue tail position into a single atomic block pointer plus slot index (mirroring `head`), removing the split `tail.index`/`tail.block` state and the 10ms post-CAS sleep loops in `pop`/`bulk_pop`
 * simplify the sync `Mutex`/`RwLock` waiter handling by sharing the FIFO wait queue and waiter-side cancel hand-off, and drop the redundant `OnceLock` around the mutex waiter queue (internal cleanup, no API change)
 * simplify the `spsc` channel's waiter handling by reusing the shared `sync::Blocker` parker and a unified `recv` wait loop instead of the private tagged-pointer blocker and wait-source event types (internal cleanup, no API change)

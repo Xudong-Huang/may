@@ -157,8 +157,19 @@ impl<T> Queue<T> {
     }
 
     /// push a value to the back of queue
-    pub fn push(&self, v: T) {
-        // the producer is the only writer of the tail
+    ///
+    /// # Safety
+    ///
+    /// This queue is single-producer: callers must guarantee that at most one
+    /// thread calls `push` at a time, and that calls made from different
+    /// threads are ordered by a happens-before edge (for example by moving the
+    /// unique producer handle to the next thread). Concurrent producers race
+    /// on the tail position and on the slot being written.
+    ///
+    /// Safe access is provided through [`Local::push_back`].
+    pub unsafe fn push(&self, v: T) {
+        // SAFETY: the caller guarantees there is no concurrent producer, and
+        // all previous producer mutations happened-before this call.
         let tail = unsafe { self.tail.0.unsync_load() };
         let (block_ptr, id) = BlockPtr::unpack(tail);
         let block = unsafe { &*block_ptr };
@@ -448,7 +459,9 @@ impl<T> Local<T> {
     /// Pushes a task to the back of the local queue
     #[inline]
     pub fn push_back(&mut self, task: T) {
-        self.0.push(task)
+        // SAFETY: `Local` is the unique producer handle for the queue and
+        // `&mut self` guarantees no concurrent call can be in progress.
+        unsafe { self.0.push(task) }
     }
 
     /// Pops a task from the local queue.
@@ -525,7 +538,8 @@ mod test {
         let q = Queue::<usize>::new();
         assert!(q.is_empty());
         for i in 0..100 {
-            q.push(i);
+            // SAFETY: single-threaded test
+            unsafe { q.push(i) };
         }
         assert_eq!(unsafe { q.len() }, 100);
         println!("{q:?}");
@@ -542,7 +556,8 @@ mod test {
         let q = Queue::new();
         let mut i = 0;
         b.iter(|| {
-            q.push(i);
+            // SAFETY: single-threaded benchmark
+            unsafe { q.push(i) };
             assert_eq!(q.pop(), Some(i));
             i += 1;
         });
@@ -558,7 +573,8 @@ mod test {
             // in other thread the value should be still 100
             thread::spawn(move || {
                 for i in 0..total_work {
-                    _q.push(i);
+                    // SAFETY: this is the only producer of the queue
+                    unsafe { _q.push(i) };
                 }
             });
 
@@ -598,7 +614,8 @@ mod test {
             // create worker threads that generate mono increasing index
             // in other thread the value should be still 100
             for i in 0..total_work {
-                q.push(i);
+                // SAFETY: single producer before the consumers start
+                unsafe { q.push(i) };
             }
 
             let sum = AtomicUsize::new(0);
@@ -656,7 +673,8 @@ mod test {
             // create worker threads that generate mono increasing index
             // in other thread the value should be still 100
             for i in 0..total_work {
-                q.push(i);
+                // SAFETY: single producer before the consumers start
+                unsafe { q.push(i) };
             }
 
             let total = Arc::new(AtomicUsize::new(0));
