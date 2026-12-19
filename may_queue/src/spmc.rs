@@ -82,6 +82,7 @@ impl<T> BlockNode<T> {
     /// write index with data
     #[inline]
     fn set(&self, index: usize, v: T) {
+        debug_assert!(index < BLOCK_SIZE);
         unsafe {
             let data = self.data.get_unchecked(index & BLOCK_MASK);
             data.value.get().write(MaybeUninit::new(v));
@@ -139,6 +140,7 @@ impl<T> BlockPtr<T> {
 
     #[inline]
     fn pack(ptr: *const BlockNode<T>, index: usize) -> *mut BlockNode<T> {
+        debug_assert!(index <= BLOCK_MASK);
         ptr.cast_mut().map_addr(|a| a | index)
     }
 }
@@ -162,7 +164,7 @@ unsafe impl<T: Send> Send for Queue<T> {}
 unsafe impl<T: Send> Sync for Queue<T> {}
 
 impl<T> Queue<T> {
-    /// create a spsc queue
+    /// create an spmc queue
     pub fn new() -> Self {
         let init_block = BlockNode::<T>::new(0);
         Queue {
@@ -330,10 +332,12 @@ impl<T> Queue<T> {
         }
     }
 
-    /// pop from the queue, if it's empty return None
+    /// Pop a batch of elements from the queue, or return an empty vec if the
+    /// queue is empty. The batch never crosses a block boundary.
     pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         // keep blocks reachable from our snapshot alive until we are done
         let guard = epoch::pin();
+        let backoff = Backoff::new();
         let mut head = self.head.0.load(Ordering::Acquire);
         let mut tail = self.tail.0.load(Ordering::Acquire);
 
@@ -342,7 +346,6 @@ impl<T> Queue<T> {
             let (block, id) = BlockPtr::unpack(head);
             let (tail_block, tail_id) = BlockPtr::unpack(tail);
             let same_block = std::ptr::eq(block, tail_block);
-            // at least leave one element to the owner
             if same_block && id >= tail_id {
                 return SmallVec::new();
             }
@@ -390,6 +393,7 @@ impl<T> Queue<T> {
                 }
                 Err(i) => {
                     head = i;
+                    backoff.spin();
                     tail = self.tail.0.load(Ordering::Acquire);
                 }
             }
@@ -510,12 +514,11 @@ impl<T> Steal<T> {
         self.0.is_empty()
     }
 
-    // #[inline]
-    // pub fn len(&self) -> usize {
-    //     self.0.len()
-    // }
-
-    /// Steals block of tasks from self and place them into `dst`.
+    /// Steals a batch of tasks from `self` and places all but one into `dst`.
+    ///
+    /// Returns the last task of the stolen batch (the most recently pushed
+    /// one), or `None` if the queue is empty. The remaining tasks are pushed
+    /// into `dst` in FIFO order.
     #[inline]
     pub fn steal_into(&self, dst: &mut Local<T>) -> Option<T> {
         if Arc::ptr_eq(&self.0, &dst.0) {
@@ -541,6 +544,131 @@ impl<T> Drop for Local<T> {
         if !std::thread::panicking() {
             assert!(self.pop().is_none(), "queue not empty");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    use std::thread;
+
+    #[test]
+    fn queue_boundaries() {
+        for total in [0usize, 1, 2, 31, 32, 33, 63, 64, 65, 100] {
+            let q = Queue::new();
+            for i in 0..total {
+                // SAFETY: single-threaded test
+                unsafe { q.push(i) };
+            }
+            assert_eq!(q.len(), total);
+            assert_eq!(q.is_empty(), total == 0);
+            for i in 0..total {
+                assert_eq!(q.pop(), Some(i));
+            }
+            assert_eq!(q.pop(), None);
+            assert_eq!(q.len(), 0);
+            assert!(q.is_empty());
+        }
+    }
+
+    #[test]
+    fn bulk_pop_boundaries() {
+        let q = Queue::new();
+        for i in 0..100 {
+            // SAFETY: single-threaded test
+            unsafe { q.push(i) };
+        }
+        let mut got = Vec::new();
+        loop {
+            let v = q.bulk_pop();
+            if v.is_empty() {
+                break;
+            }
+            assert!(v.len() <= BLOCK_SIZE);
+            got.extend(v);
+        }
+        assert_eq!(got, (0..100).collect::<Vec<_>>());
+        assert!(q.is_empty());
+        assert_eq!(q.len(), 0);
+    }
+
+    #[test]
+    fn drop_all_values() {
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let q = Queue::new();
+        for _ in 0..100 {
+            // SAFETY: single-threaded test
+            unsafe { q.push(Counted(dropped.clone())) };
+        }
+        let batch = q.bulk_pop();
+        assert_eq!(batch.len(), BLOCK_SIZE);
+        drop(batch);
+        assert_eq!(dropped.load(Ordering::Relaxed), BLOCK_SIZE);
+        drop(q);
+        assert_eq!(dropped.load(Ordering::Relaxed), 100);
+    }
+
+    #[test]
+    fn local_and_steal_stress() {
+        let (steal, mut owner) = super::local::<usize>();
+        let total = 50_000usize;
+        let done = Arc::new(AtomicBool::new(false));
+        let collected = Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+
+        for _ in 0..4 {
+            let stealer = steal.clone();
+            let done = done.clone();
+            let collected = collected.clone();
+            handles.push(thread::spawn(move || {
+                let (_unused, mut dst) = super::local::<usize>();
+                let mut values = Vec::new();
+                loop {
+                    if let Some(v) = stealer.steal_into(&mut dst) {
+                        values.push(v);
+                    }
+                    while let Some(v) = dst.pop() {
+                        values.push(v);
+                    }
+                    if done.load(Ordering::Acquire) && stealer.is_empty() {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                collected.lock().unwrap().extend(values);
+            }));
+        }
+
+        let mut values = Vec::new();
+        for i in 0..total {
+            owner.push_back(i);
+            if i % 7 == 0 {
+                if let Some(v) = owner.pop() {
+                    values.push(v);
+                }
+            }
+        }
+        while let Some(v) = owner.pop() {
+            values.push(v);
+        }
+        done.store(true, Ordering::Release);
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        values.extend(collected.lock().unwrap().iter().copied());
+        values.sort_unstable();
+        assert_eq!(values, (0..total).collect::<Vec<_>>());
+        assert!(steal.is_empty());
     }
 }
 
