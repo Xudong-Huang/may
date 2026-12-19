@@ -231,24 +231,46 @@ impl<T> Queue<T> {
         self.tail.index.store(new_index, Ordering::Release);
     }
 
-    /// Peek at the head value without popping it.
+    /// Call `f` with the head value without popping it.
+    ///
+    /// Returns `None` if the queue is empty.
+    ///
+    /// ```compile_fail
+    /// use may_queue::spsc::Queue;
+    ///
+    /// let mut q = Queue::<i32>::new();
+    /// q.peek_with(|_| {
+    ///     let _ = q.pop();
+    /// });
+    /// ```
+    pub fn peek_with<F, R>(&mut self, f: F) -> Option<R>
+    where
+        F: FnOnce(&T) -> R,
+    {
+        // SAFETY: `&mut self` prevents the closure from borrowing the queue
+        // and calling `pop`/`bulk_pop` reentrantly.
+        unsafe { self.peek_with_unchecked(f) }
+    }
+
+    /// Call `f` with the head value.
     ///
     /// # Safety
     ///
-    /// The caller must be the sole consumer: no `pop`, `bulk_pop`, `peek`, or
-    /// other mutation of the queue may be in progress concurrently (the head
-    /// position is read with unsynchronized loads). The returned reference is
-    /// invalidated by a subsequent `pop` or `bulk_pop` of the head value; it
-    /// must not be used after that value has been popped.
-    pub unsafe fn peek(&self) -> Option<&T> {
-        let index = self.head.index.unsync_load();
+    /// The caller must ensure no reentrant or concurrent mutation of the head
+    /// position while `f` runs.
+    unsafe fn peek_with_unchecked<F, R>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(&T) -> R,
+    {
+        let index = unsafe { self.head.index.unsync_load() };
         let push_index = self.tail.index.load(Ordering::Acquire);
         if index == push_index {
             return None;
         }
 
-        let head = &*self.head.block.unsync_load();
-        Some(head.peek(index))
+        let head = unsafe { &*self.head.block.unsync_load() };
+        let value = unsafe { head.peek(index) };
+        Some(f(value))
     }
 
     /// pop from the queue, if it's empty return None
@@ -386,6 +408,21 @@ impl<T> Sender<T> {
 }
 
 impl<T> Receiver<T> {
+    /// Call `f` with the head value without popping it.
+    ///
+    /// Returns `None` if the queue is empty. The value is not taken out, and
+    /// the producer may continue pushing to the tail while `f` runs.
+    pub fn peek_with<F, R>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(&T) -> R,
+    {
+        // SAFETY: `Receiver` is `!Sync`, and every mutating method
+        // (`pop`/`bulk_pop`) requires `&mut self`, so `f` cannot reenter a
+        // mutating operation. The producer only writes tail slots and cannot
+        // reclaim the head block while the head index is unchanged.
+        unsafe { self.queue.peek_with_unchecked(f) }
+    }
+
     /// pop a value from the queue
     pub fn pop(&mut self) -> Option<T> {
         self.queue.pop()
@@ -509,14 +546,24 @@ mod tests {
     }
 
     #[test]
-    fn spsc_peek() {
-        let q = Queue::new();
-        assert_eq!(unsafe { q.peek() }, None);
+    fn spsc_peek_with() {
+        let mut q = Queue::new();
+        assert_eq!(q.peek_with(|v| *v), None);
         q.push(1);
-        assert_eq!(unsafe { q.peek() }, Some(&1));
+        assert_eq!(q.peek_with(|v| *v), Some(1));
         let v = q.pop();
         assert_eq!(v, Some(1));
-        assert_eq!(unsafe { q.peek() }, None);
+        assert_eq!(q.peek_with(|v| *v), None);
+    }
+
+    #[test]
+    fn receiver_peek_with() {
+        let (mut tx, mut rx) = Queue::new().split();
+        assert_eq!(rx.peek_with(|v| *v), None);
+        tx.push(7);
+        assert_eq!(rx.peek_with(|v| *v), Some(7));
+        assert_eq!(rx.pop(), Some(7));
+        assert_eq!(rx.peek_with(|v| *v), None);
     }
 
     #[test]

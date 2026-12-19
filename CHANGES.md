@@ -1,11 +1,12 @@
 ## Unreleased
 
-* add stable `spsc` tests for `peek` and for dropping a non-empty queue across blocks
+* replace the unsafe `spsc::Queue::peek` with a safe `peek_with` closure API, and add `spsc::Receiver::peek_with`
+* add stable `spsc` tests for `peek_with` and for dropping a non-empty queue across blocks
 * handle `usize` index wrap in `spsc::Queue::bulk_pop` without overflow or underflow, and add wrap tests for `pop` and `bulk_pop`
 * cache-pad the `spsc` head position so consumer head updates do not false-share with the producer-only `inner_cache` fields
 * remove the redundant release fence from `spsc` pushes; the release store on `tail.index` already publishes the slot write
 * fix the unused `std::ptr` import warning when `may_queue` is built without the `inner_cache` feature
-* document the full safety contract of `spsc::Queue::peek`, note that `spsc::Queue::len`/`is_empty` are approximate under concurrency, and warn about the inline `SmallVec` stack cost of `spsc::bulk_pop`
+* note that `spsc::Queue::len`/`is_empty` are approximate under concurrency, and warn about the inline `SmallVec` stack cost of `spsc::bulk_pop`
 * make `may_queue::spsc::Queue` `!Sync` so safe code cannot run multiple producers or consumers, and implement `Send` for the split `Sender`/`Receiver` halves for any `T: Send`
 * optimize the `mpsc` block-boundary handoff by separating the tail index and block hint onto different cache lines, publishing the last slot after releasing the switch, and preallocating the next-next block from the slot-0 producer (with a boundary fallback) so the last-slot producer normally performs no allocation
 * fix `mpsc` tail ABA and stale tail-block reads: track the tail with a monotonic index plus a block hint (switch bit at block boundaries), remove the `BlockNode::start` field and tail-block snapshot dereference, and use the top bit of `usize` for portability
