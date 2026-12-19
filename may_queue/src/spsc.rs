@@ -127,6 +127,15 @@ impl<T> Position<T> {
 }
 
 /// spsc unbounded queue
+///
+/// `Queue` is `Send` but not `Sync`: it can be moved to another thread, but
+/// must not be shared between threads while it is in use. Use [`Queue::split`]
+/// to obtain a [`Sender`]/[`Receiver`] pair for cross-thread use.
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<may_queue::spsc::Queue<i32>>();
+/// ```
 #[derive(Debug)]
 pub struct Queue<T> {
     // -----------------------------------------
@@ -146,11 +155,11 @@ pub struct Queue<T> {
 
     /// Indicates that dropping a `Queue<T>` may drop values of type `T`.
     _marker: PhantomData<T>,
-}
 
-// Sync implementation for Queue does not allow for unsynchronised concurrent push/pop operations.
-// unsafe impl<T: Send> Send for Queue<T> {}
-// unsafe impl<T: Send> Sync for Queue<T> {}
+    // `Cell<()>` is `Send` but `!Sync`. The producer and consumer sides use
+    // unsynchronized loads/stores, so a `Queue` must never be shared.
+    _not_sync: PhantomData<Cell<()>>,
+}
 
 impl<T> Queue<T> {
     /// create a spsc queue
@@ -165,6 +174,7 @@ impl<T> Queue<T> {
             last_head: AtomicPtr::new(init_block),
 
             _marker: PhantomData,
+            _not_sync: PhantomData,
         }
     }
 
@@ -309,16 +319,35 @@ impl<T> Queue<T> {
 }
 
 /// The producer half of a split [`Queue`]. It is `Send` but not `Sync`.
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<may_queue::spsc::Sender<i32>>();
+/// ```
 pub struct Sender<T> {
     queue: Arc<Queue<T>>,
     _not_sync: PhantomData<Cell<()>>,
 }
 
 /// The consumer half of a split [`Queue`]. It is `Send` but not `Sync`.
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<may_queue::spsc::Receiver<i32>>();
+/// ```
 pub struct Receiver<T> {
     queue: Arc<Queue<T>>,
     _not_sync: PhantomData<Cell<()>>,
 }
+
+// SAFETY: `Sender` is `!Sync` and not cloneable, and `push` takes `&mut self`
+// (`len`/`is_empty` only perform atomic loads), so at most one thread can
+// produce at a time. `T: Send` allows pushed values to cross threads.
+unsafe impl<T: Send> Send for Sender<T> {}
+// SAFETY: `Receiver` is `!Sync` and not cloneable, and `pop`/`bulk_pop` take
+// `&mut self` (`len`/`is_empty` only perform atomic loads), so at most one
+// thread can consume at a time.
+unsafe impl<T: Send> Send for Receiver<T> {}
 
 impl<T> Sender<T> {
     /// push a value to the queue
@@ -421,6 +450,9 @@ mod tests {
         fn is_send<S: Send>() {}
         is_send::<Sender<usize>>();
         is_send::<Receiver<usize>>();
+        // `T: Send` is enough even when `T` is `!Sync`
+        is_send::<Sender<std::cell::Cell<u8>>>();
+        is_send::<Receiver<std::cell::Cell<u8>>>();
         let (mut tx, mut rx) = Queue::new().split();
         let h = std::thread::spawn(move || {
             for i in 0..1000usize {
@@ -482,22 +514,7 @@ mod bench {
     use self::test::Bencher;
 
     use super::*;
-    use std::sync::Arc;
     use std::thread;
-
-    use crate::test_queue::ScBlockPop;
-
-    impl<T> ScBlockPop<T> for super::Queue<T> {
-        fn block_pop(&self) -> T {
-            let backoff = crossbeam_utils::Backoff::new();
-            loop {
-                match self.pop() {
-                    Some(v) => return v,
-                    None => backoff.snooze(),
-                }
-            }
-        }
-    }
 
     #[test]
     fn spsc_peek() {
@@ -513,20 +530,18 @@ mod bench {
     #[bench]
     fn bulk_pop_1p1c_bench(b: &mut Bencher) {
         b.iter(|| {
-            let q = Arc::new(Queue::new());
+            let (mut tx, mut rx) = Queue::new().split();
             let total_work: usize = if cfg!(miri) { 200 } else { 1_000_000 };
             // create worker threads that generate mono increasing index
-            let _q = q.clone();
-            // in other thread the value should be still 100
             thread::spawn(move || {
                 for i in 0..total_work {
-                    _q.push(i);
+                    tx.push(i);
                 }
             });
 
             let mut size = 0;
             while size < total_work {
-                let v = q.bulk_pop();
+                let v = rx.bulk_pop();
                 for (start, i) in v.iter().enumerate() {
                     assert_eq!(*i, start + size);
                 }
@@ -549,19 +564,23 @@ mod bench {
     #[bench]
     fn multi_1p1c_test(b: &mut Bencher) {
         b.iter(|| {
-            let q = Arc::new(Queue::new());
+            let (mut tx, mut rx) = Queue::new().split();
             let total_work: usize = if cfg!(miri) { 200 } else { 1_000_000 };
             // create worker threads that generate mono increasing index
-            let _q = q.clone();
-            // in other thread the value should be still 100
             thread::spawn(move || {
                 for i in 0..total_work {
-                    _q.push(i);
+                    tx.push(i);
                 }
             });
 
+            let backoff = crossbeam_utils::Backoff::new();
             for i in 0..total_work {
-                let v = q.block_pop();
+                let v = loop {
+                    match rx.pop() {
+                        Some(v) => break v,
+                        None => backoff.snooze(),
+                    }
+                };
                 assert_eq!(i, v);
             }
         });
