@@ -5,16 +5,11 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::panic::{RefUnwindSafe, UnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::sync::{LockResult, OnceLock, TryLockError, TryLockResult};
+use std::sync::{LockResult, TryLockError, TryLockResult};
 
-use super::blocking::{cancel_disabled, cancel_pending, SyncBlocker};
+use super::blocking::WaitQueue;
 use super::poison;
 use crate::cancel::trigger_cancel_panic;
-use crate::park::ParkError;
-
-use crossbeam::queue::SegQueue as Queue;
 
 /// A mutual exclusion primitive useful for protecting shared data.
 ///
@@ -22,11 +17,9 @@ use crossbeam::queue::SegQueue as Queue;
 /// a coroutine yields the underlying thread instead of blocking it, and the
 /// wait can be canceled. Waiter hand-off is FIFO.
 pub struct Mutex<T: ?Sized> {
-    // the waiting blocker list, allocated lazily on first contention
-    // so that `Mutex::new` can be a const fn
-    to_wake: OnceLock<Queue<Arc<SyncBlocker>>>,
-    // track how many blockers are waiting on the mutex
-    cnt: AtomicUsize,
+    // the waiter FIFO queue and lock ownership state; the queue allocates on
+    // first contention so that `Mutex::new` can be a const fn
+    waiters: WaitQueue,
     poison: poison::Flag,
     data: UnsafeCell<T>,
 }
@@ -70,12 +63,11 @@ unsafe impl<T: ?Sized + Sync> Sync for MutexGuard<'_, T> {}
 impl<T> Mutex<T> {
     /// Creates a new mutex in an unlocked state ready for use.
     ///
-    /// This is a `const fn`: the waiter queue is initialized lazily on
-    /// first contention, so an uncontended mutex never allocates.
+    /// This is a `const fn`: the waiter queue only allocates on first
+    /// contention, so an uncontended mutex never allocates.
     pub const fn new(t: T) -> Mutex<T> {
         Mutex {
-            to_wake: OnceLock::new(),
-            cnt: AtomicUsize::new(0),
+            waiters: WaitQueue::new(),
             poison: poison::Flag::new(),
             data: UnsafeCell::new(t),
         }
@@ -104,60 +96,12 @@ impl<T: ?Sized> Mutex<T> {
             Err(TryLockError::Poisoned(e)) => return Err(e),
         }
 
-        let wait_queue = self.to_wake.get_or_init(Queue::new);
-        let cur = SyncBlocker::current();
-        // register blocker first
-        wait_queue.push(cur.clone());
-        // inc the cnt, if it's the first grab, unpark the first waiter
-        if self.cnt.fetch_add(1, Ordering::SeqCst) == 0 {
-            let w = wait_queue.pop().expect("got null blocker!");
-            if !w.try_hand_off() {
-                self.unlock();
-            }
+        if self.waiters.acquire().is_err() {
+            // a canceled wait has already had any raced hand-off forwarded;
+            // now we can safely go with the cancel panic
+            trigger_cancel_panic();
         }
-
-        let mut ret = cur.park(None);
-        // A cancel that lands while cancellation is disabled is deferred: the
-        // caller (`Condvar`'s re-lock) panics at a safe point afterwards, so
-        // the wait has to survive the cancel and keep waiting for the lock.
-        // Stop as soon as the lock has been handed over to us.
-        while ret == Err(ParkError::Canceled) && !cur.is_unparked() && cancel_disabled() {
-            ret = cur.park(None);
-        }
-        // A deferred cancel can race with the hand-off: `cancel` takes the
-        // park registration first, then the unlock pops our blocker and counts
-        // us as the owner. The canceled park reports `Canceled`, but the lock
-        // is ours, so take it and let the caller handle the deferred cancel
-        // after it re-enables cancellation. Panicking here would unwind
-        // through `Condvar`'s caller-owned guard and unlock a mutex this wait
-        // no longer owns.
-        if ret == Err(ParkError::Canceled) && cur.is_unparked() && cancel_disabled() {
-            ret = Ok(());
-        }
-
-        match ret {
-            Ok(_) => {
-                // the wake can beat the cancel, which then has nothing left to
-                // schedule: the cancel bit is set but the park returned Ok, so
-                // the lock must not be handed to a canceled wait
-                if cancel_pending() {
-                    self.unlock();
-                    trigger_cancel_panic();
-                }
-                MutexGuard::new(self)
-            }
-            Err(ParkError::Timeout) => unreachable!("mutex timeout"),
-            Err(ParkError::Canceled) => {
-                // the lock may have been handed over concurrently with the
-                // cancellation; `leave_wait` decides atomically which side
-                // forwards it
-                if cur.leave_wait() {
-                    self.unlock();
-                }
-                // now we can safely go with the cancel panic
-                trigger_cancel_panic();
-            }
-        }
+        MutexGuard::new(self)
     }
 
     /// Attempts to acquire the mutex without blocking.
@@ -170,30 +114,19 @@ impl<T: ?Sized> Mutex<T> {
     ///   poisoned; the guard can be recovered from the error and unlocking
     ///   happens when the error is dropped.
     pub fn try_lock(&self) -> TryLockResult<MutexGuard<'_, T>> {
-        match self
-            .cnt
-            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
-        {
-            Ok(_) => Ok(MutexGuard::new(self)?),
-            Err(_) => Err(TryLockError::WouldBlock),
+        if self.waiters.try_acquire() {
+            Ok(MutexGuard::new(self)?)
+        } else {
+            Err(TryLockError::WouldBlock)
         }
     }
 
-    /// Pop one waiter from the queue and unpark it.
+    /// Releases the lock and hands it to the next live waiter, if any.
     ///
-    /// This function is called internally when the mutex is unlocked to wake up
-    /// one of the waiting coroutines, if any. It will continue to unpark waiters
-    /// until it finds one that is not canceled.
-    fn unlock(&self) {
-        let wait_queue = self.to_wake.get_or_init(Queue::new);
-        let mut cnt = self.cnt.fetch_sub(1, Ordering::SeqCst);
-        while cnt > 1 {
-            let w = wait_queue.pop().expect("got null blocker!");
-            if w.try_hand_off() {
-                break;
-            }
-            cnt = self.cnt.fetch_sub(1, Ordering::SeqCst);
-        }
+    /// Also used internally by `Condvar` to release the guard's mutex while
+    /// waiting without dropping the guard.
+    pub(crate) fn unlock(&self) {
+        self.waiters.release();
     }
 
     /// Returns `true` if the mutex is poisoned.
@@ -287,12 +220,34 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for Mutex<T> {
 impl<'mutex, T: ?Sized> MutexGuard<'mutex, T> {
     fn new(lock: &'mutex Mutex<T>) -> LockResult<MutexGuard<'mutex, T>> {
         // the acquire ordering is provided by the SeqCst operations on
-        // `cnt` in the lock/unlock paths, no extra fence is needed
+        // `cnt` in the waiter queue's lock/unlock paths, no extra fence is
+        // needed
         poison::map_result(lock.poison.borrow(), |guard| MutexGuard {
             __lock: lock,
             __poison: guard,
             _marker: PhantomData,
         })
+    }
+
+    /// Returns the mutex this guard borrows.
+    pub(crate) fn mutex(&self) -> &'mutex Mutex<T> {
+        self.__lock
+    }
+
+    /// Returns the poison flag of the mutex this guard borrows.
+    pub(crate) fn poison_flag(&self) -> &poison::Flag {
+        &self.__lock.poison
+    }
+
+    /// Releases the mutex without running the poison-on-panic check.
+    ///
+    /// Used when a coroutine wait is canceled: the cancel unwind is not a
+    /// panic in the critical section, so the guard is forgotten and the mutex
+    /// unlocked directly to avoid poisoning it.
+    pub(crate) fn unlock_without_poison(self) {
+        let lock = self.__lock;
+        ::std::mem::forget(self);
+        lock.unlock();
     }
 }
 
@@ -327,24 +282,13 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for MutexGuard<'_, T> {
     }
 }
 
-// below functions are used by condvar but not exported to user
-pub fn unlock_mutex<T: ?Sized>(lock: &Mutex<T>) {
-    lock.unlock();
-}
-
-pub fn guard_lock<'a, T: ?Sized>(guard: &MutexGuard<'a, T>) -> &'a Mutex<T> {
-    guard.__lock
-}
-
-pub fn guard_poison<'a, T: ?Sized>(guard: &MutexGuard<'a, T>) -> &'a poison::Flag {
-    &guard.__lock.poison
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sync::mpsc::channel;
     use crate::sync::Condvar;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::thread;
 
     struct Packet<T>(Arc<(Mutex<T>, Condvar)>);
@@ -353,6 +297,16 @@ mod tests {
 
     #[derive(Eq, PartialEq, Debug)]
     struct NonCopy(i32);
+
+    /// Poison `m` by panicking while holding its lock on another thread.
+    fn poison_mutex<T: Send + 'static>(m: &Arc<Mutex<T>>) {
+        let m = m.clone();
+        let _ = thread::spawn(move || {
+            let _lock = m.lock().unwrap();
+            panic!("test panic in inner thread to poison mutex");
+        })
+        .join();
+    }
 
     /// `Sync` is `T: Sync` only (not `T: Send`) and the guard is `!Send`;
     /// the negative bounds are checked by the compile_fail doctests on
@@ -452,12 +406,7 @@ mod tests {
     #[test]
     fn test_into_inner_poison() {
         let m = Arc::new(Mutex::new(NonCopy(10)));
-        let m2 = m.clone();
-        let _ = thread::spawn(move || {
-            let _lock = m2.lock().unwrap();
-            panic!("test panic in inner thread to poison mutex");
-        })
-        .join();
+        poison_mutex(&m);
 
         assert!(m.is_poisoned());
         match Arc::try_unwrap(m).unwrap().into_inner() {
@@ -476,12 +425,7 @@ mod tests {
     #[test]
     fn test_get_mut_poison() {
         let m = Arc::new(Mutex::new(NonCopy(10)));
-        let m2 = m.clone();
-        let _ = thread::spawn(move || {
-            let _lock = m2.lock().unwrap();
-            panic!("test panic in inner thread to poison mutex");
-        })
-        .join();
+        poison_mutex(&m);
 
         assert!(m.is_poisoned());
         match Arc::try_unwrap(m).unwrap().get_mut() {
@@ -493,12 +437,7 @@ mod tests {
     #[test]
     fn test_clear_poison() {
         let m = Arc::new(Mutex::new(NonCopy(10)));
-        let m2 = m.clone();
-        let _ = thread::spawn(move || {
-            let _lock = m2.lock().unwrap();
-            panic!("test panic in inner thread to poison mutex");
-        })
-        .join();
+        poison_mutex(&m);
 
         assert!(m.is_poisoned());
         m.clear_poison();
@@ -568,12 +507,7 @@ mod tests {
     fn test_mutex_arc_poison() {
         let arc = Arc::new(Mutex::new(1));
         assert!(!arc.is_poisoned());
-        let arc2 = arc.clone();
-        let _ = thread::spawn(move || {
-            let lock = arc2.lock().unwrap();
-            assert_eq!(*lock, 2);
-        })
-        .join();
+        poison_mutex(&arc);
         assert!(arc.lock().is_err());
         assert!(arc.is_poisoned());
     }

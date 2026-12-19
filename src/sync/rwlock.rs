@@ -5,17 +5,14 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::panic::{RefUnwindSafe, UnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::sync::{LockResult, OnceLock, PoisonError, TryLockError, TryLockResult};
+use std::sync::{LockResult, PoisonError, TryLockError, TryLockResult};
 use std::thread;
 
 use crate::cancel::trigger_cancel_panic;
 use crate::park::ParkError;
-use crossbeam::queue::SegQueue;
 
-use super::blocking::{cancel_disabled, cancel_pending, SyncBlocker};
-use super::mutex::{self, Mutex, MutexGuard};
+use super::blocking::WaitQueue;
+use super::mutex::{Mutex, MutexGuard};
 use super::poison;
 
 /// A reader-writer lock.
@@ -35,11 +32,9 @@ use super::poison;
 /// under a constant stream of readers. Apart from that, waiter hand-off is
 /// FIFO.
 pub struct RwLock<T: ?Sized> {
-    // the waiting blocker list, allocated lazily on first contention
-    // so that `RwLock::new` can be a const fn
-    to_wake: OnceLock<SegQueue<Arc<SyncBlocker>>>,
-    // track how many blockers are waiting on the mutex
-    cnt: AtomicUsize,
+    // the waiter FIFO queue and lock ownership state; the queue allocates on
+    // first contention so that `RwLock::new` can be a const fn
+    waiters: WaitQueue,
 
     // the reader mutex that track the reader count
     rlock: Mutex<usize>,
@@ -104,12 +99,11 @@ unsafe impl<T: ?Sized + Sync> Sync for RwLockWriteGuard<'_, T> {}
 impl<T> RwLock<T> {
     /// Creates a new instance of an `RwLock<T>` which is unlocked.
     ///
-    /// This is a `const fn`: the waiter queue is initialized lazily on
-    /// first contention, so an uncontended lock never allocates.
+    /// This is a `const fn`: the waiter queue only allocates on first
+    /// contention, so an uncontended lock never allocates.
     pub const fn new(t: T) -> RwLock<T> {
         RwLock {
-            to_wake: OnceLock::new(),
-            cnt: AtomicUsize::new(0),
+            waiters: WaitQueue::new(),
             rlock: Mutex::new(0),
             poison: poison::Flag::new(),
             data: UnsafeCell::new(t),
@@ -121,64 +115,10 @@ impl<T: ?Sized> RwLock<T> {
     // global mutex lock without return a guard
     fn lock(&self) -> Result<(), ParkError> {
         // try lock first
-        match self.try_lock() {
-            Ok(_) => return Ok(()),
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Poisoned(_)) => {
-                unreachable!("poison is reported only after the lock is acquired")
-            }
+        if self.try_lock().is_ok() {
+            return Ok(());
         }
-
-        let wait_queue = self.to_wake.get_or_init(SegQueue::new);
-
-        let cur = SyncBlocker::current();
-        // register blocker first
-        wait_queue.push(cur.clone());
-        // inc the cnt, if it's the first grab, unpark the first waiter
-        if self.cnt.fetch_add(1, Ordering::SeqCst) == 0 {
-            let w = wait_queue.pop().expect("got null blocker!");
-            if !w.try_hand_off() {
-                self.unlock();
-            }
-        }
-        let mut ret = cur.park(None);
-        // A cancel that lands while cancellation is disabled is deferred, so
-        // the wait has to survive it and keep waiting for the lock. Stop as
-        // soon as the lock has been handed over to us.
-        while ret == Err(ParkError::Canceled) && !cur.is_unparked() && cancel_disabled() {
-            ret = cur.park(None);
-        }
-        // Same race as `Mutex::lock`: the deferred cancel can lose to the
-        // hand-off, which counts us as the owner while the canceled park
-        // reports `Canceled`. Take the lock and let the caller handle the
-        // deferred cancel after it re-enables cancellation.
-        if ret == Err(ParkError::Canceled) && cur.is_unparked() && cancel_disabled() {
-            ret = Ok(());
-        }
-
-        match ret {
-            Ok(_) => {
-                // the wake can beat the cancel, which then has nothing left to
-                // schedule: the cancel bit is set but the park returned Ok, so
-                // the lock must not be handed to a canceled wait
-                if cancel_pending() {
-                    self.unlock();
-                    return Err(ParkError::Canceled);
-                }
-                Ok(())
-            }
-            Err(ParkError::Timeout) => unreachable!("rwlock timeout"),
-            Err(ParkError::Canceled) => {
-                // the lock may have been handed over concurrently with the
-                // cancellation; `leave_wait` decides atomically which side
-                // forwards it
-                if cur.leave_wait() {
-                    self.unlock();
-                }
-
-                Err(ParkError::Canceled)
-            }
-        }
+        self.waiters.acquire()
     }
 
     fn try_lock(&self) -> TryLockResult<()> {
@@ -187,29 +127,16 @@ impl<T: ?Sized> RwLock<T> {
         // never acquired, and its drop would unlock a lock it never held,
         // underflowing `cnt`. Poison is reported by the guard constructors,
         // which are only called after a real acquisition.
-        if self
-            .cnt
-            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
+        if self.waiters.try_acquire() {
             Ok(())
         } else {
             Err(TryLockError::WouldBlock)
         }
     }
 
-    /// Pop one waiter from the queue and unpark it
-    /// until it finds one that is not canceled.
+    /// Release the lock and hand it to the next live waiter, if any.
     fn unlock(&self) {
-        let wait_queue = self.to_wake.get_or_init(SegQueue::new);
-        let mut cnt = self.cnt.fetch_sub(1, Ordering::SeqCst);
-        while cnt > 1 {
-            let w = wait_queue.pop().expect("got null blocker!");
-            if w.try_hand_off() {
-                break;
-            }
-            cnt = self.cnt.fetch_sub(1, Ordering::SeqCst);
-        }
+        self.waiters.release();
     }
 
     /// Locks this `RwLock` with shared read access, blocking the current
@@ -231,10 +158,8 @@ impl<T: ?Sized> RwLock<T> {
         let mut r = self.rlock.lock().expect("rwlock read");
         if *r == 0 {
             if let Err(ParkError::Canceled) = self.lock() {
-                // don't set the poison flag
-                ::std::mem::forget(r);
-                // release the mutex to let other run
-                mutex::unlock_mutex(&self.rlock);
+                // the cancel unwind is not a panic in the critical section
+                r.unlock_without_poison();
                 // now we can safely go with the cancel panic
                 trigger_cancel_panic();
             }

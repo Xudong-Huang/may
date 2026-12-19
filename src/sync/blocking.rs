@@ -7,7 +7,10 @@
 //! * `SyncBlocker`: a [`Blocker`] with an additional hand-off protocol used by
 //!   the synchronization primitives to survive the race between a waiter
 //!   leaving (timeout/cancel) and a producer handing it a resource.
+//! * [`WaitQueue`]: a FIFO waiter queue on top of `SyncBlocker`, shared by the
+//!   `Mutex` and `RwLock` lock paths.
 
+use crossbeam::queue::SegQueue;
 use parking_lot::{Condvar, Mutex};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -303,6 +306,54 @@ impl SyncBlocker {
         self.blocker.park(timeout)
     }
 
+    /// Waiter half of the hand-off for the lock primitives (`Mutex`/`RwLock`).
+    ///
+    /// Parks until a producer hands the resource over, folding in the cancel
+    /// rules shared by the lock waits:
+    ///
+    /// * a cancel that lands while cancellation is disabled is deferred, so
+    ///   the wait keeps parking until the hand-off arrives;
+    /// * a canceled park that loses the race to the hand-off is treated as a
+    ///   successful acquisition while cancellation is disabled — the deferred
+    ///   cancel is handled by the caller once cancellation is re-enabled;
+    /// * an `Ok` park with a pending cancel (the wake beat the cancel) is
+    ///   reported as `Canceled`, so the caller's [`leave_wait`](Self::leave_wait)
+    ///   path forwards the resource instead of handing it to a canceled waiter.
+    ///
+    /// Returns `Ok(())` when the waiter owns the resource, and
+    /// `Err(ParkError::Canceled)` otherwise; in the latter case the caller
+    /// must still call [`leave_wait`](Self::leave_wait) to decide whether a
+    /// concurrent hand-off needs forwarding.
+    pub fn wait_handoff(&self) -> Result<(), ParkError> {
+        let mut ret = self.park(None);
+        // A cancel that lands while cancellation is disabled is deferred: the
+        // caller (`Condvar`'s re-lock) panics at a safe point afterwards, so
+        // the wait has to survive the cancel and keep waiting for the lock.
+        // Stop as soon as the lock has been handed over to us.
+        while ret == Err(ParkError::Canceled) && cancel_disabled() {
+            if self.is_unparked() {
+                // A deferred cancel can race with the hand-off: `cancel` takes
+                // the park registration first, then the unlock pops our
+                // blocker and counts us as the owner. The canceled park
+                // reports `Canceled`, but the lock is ours, so take it and let
+                // the caller handle the deferred cancel after it re-enables
+                // cancellation. Panicking here would unwind through
+                // `Condvar`'s caller-owned guard and unlock a mutex this wait
+                // no longer owns.
+                ret = Ok(());
+                break;
+            }
+            ret = self.park(None);
+        }
+        // The wake can beat the cancel, which then has nothing left to
+        // schedule: the cancel bit is set but the park returned `Ok`, so the
+        // resource must not be handed to a canceled wait.
+        if ret.is_ok() && cancel_pending() {
+            ret = Err(ParkError::Canceled);
+        }
+        ret
+    }
+
     /// Wake the waiter after the hand-off claim has been published.
     ///
     /// [`try_hand_off`](Self::try_hand_off) stores `UNPARKED` before waking so
@@ -342,6 +393,79 @@ impl SyncBlocker {
         self.status
             .compare_exchange(0, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
+    }
+}
+
+/// A FIFO waiter queue for a lock whose ownership is `cnt` (`0` when free).
+///
+/// Shared by the [`Mutex`](super::Mutex) and [`RwLock`](super::RwLock) slow
+/// paths. The queue itself allocates on first push, so a `const fn new` lock
+/// does not allocate until it is first contended.
+pub(crate) struct WaitQueue {
+    to_wake: SegQueue<Arc<SyncBlocker>>,
+    // number of waiters plus the owner: 0 when the lock is free
+    cnt: AtomicUsize,
+}
+
+impl WaitQueue {
+    pub const fn new() -> Self {
+        WaitQueue {
+            to_wake: SegQueue::new(),
+            cnt: AtomicUsize::new(0),
+        }
+    }
+
+    /// Try to take a free lock without waiting.
+    #[inline]
+    pub fn try_acquire(&self) -> bool {
+        self.cnt
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// Wait for the lock to be handed over to this waiter.
+    ///
+    /// Returns `Ok(())` holding the lock. On `Err(ParkError::Canceled)` the
+    /// lock was not acquired; a hand-off that raced with the cancellation is
+    /// forwarded to the next waiter.
+    pub fn acquire(&self) -> Result<(), ParkError> {
+        let cur = SyncBlocker::current();
+        // register blocker first
+        self.to_wake.push(cur.clone());
+        // inc the cnt, if it's the first grab, unpark the first waiter
+        if self.cnt.fetch_add(1, Ordering::SeqCst) == 0 {
+            let w = self.to_wake.pop().expect("got null blocker!");
+            if !w.try_hand_off() {
+                self.release();
+            }
+        }
+
+        match cur.wait_handoff() {
+            Ok(()) => Ok(()),
+            Err(ParkError::Canceled) => {
+                // the lock may have been handed over concurrently with the
+                // cancellation; `leave_wait` decides atomically which side
+                // forwards it
+                if cur.leave_wait() {
+                    self.release();
+                }
+                Err(ParkError::Canceled)
+            }
+            Err(ParkError::Timeout) => unreachable!("lock wait timeout"),
+        }
+    }
+
+    /// Release the lock and hand it to the next live waiter, if any.
+    ///
+    /// Iterative on purpose: a cancel storm can leave many released blockers
+    /// queued, and recursing would overflow the (small) coroutine stack.
+    pub fn release(&self) {
+        while self.cnt.fetch_sub(1, Ordering::SeqCst) > 1 {
+            let w = self.to_wake.pop().expect("got null blocker!");
+            if w.try_hand_off() {
+                break;
+            }
+        }
     }
 }
 

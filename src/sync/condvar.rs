@@ -9,7 +9,7 @@ use std::sync::{LockResult, PoisonError};
 use std::time::Duration;
 
 use super::blocking::{cancel_pending, SyncBlocker};
-use super::mutex::{self, Mutex, MutexGuard};
+use super::mutex::{Mutex, MutexGuard};
 use crate::cancel::trigger_cancel_panic;
 use crate::coroutine::is_coroutine;
 use crate::coroutine_impl::current_cancel_data;
@@ -70,7 +70,7 @@ impl Condvar {
         self.to_wake.push(cur.clone());
 
         // unlock the mutex to let other continue
-        mutex::unlock_mutex(lock);
+        lock.unlock();
 
         // wait until coming back
         let ret = cur.park(dur);
@@ -142,18 +142,16 @@ impl Condvar {
     /// different mutex than the one this condition variable is bound to.
     pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> LockResult<MutexGuard<'a, T>> {
         let poisoned = {
-            let lock = mutex::guard_lock(&guard);
+            let lock = guard.mutex();
             self.verify(lock as *const _ as usize);
             let ret = self.wait_impl(lock, None);
             if ret == Err(ParkError::Canceled) {
-                // don't set the poison flag
-                ::std::mem::forget(guard);
-                // release the mutex to let other run
-                mutex::unlock_mutex(lock);
+                // the cancel unwind is not a panic in the critical section
+                guard.unlock_without_poison();
                 // now we can safely go with the cancel panic
                 trigger_cancel_panic();
             }
-            mutex::guard_poison(&guard).get()
+            guard.poison_flag().get()
         };
         if poisoned {
             Err(PoisonError::new(guard))
@@ -235,21 +233,16 @@ impl Condvar {
         dur: Duration,
     ) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)> {
         let (poisoned, result) = {
-            let lock = mutex::guard_lock(&guard);
+            let lock = guard.mutex();
             self.verify(lock as *const _ as usize);
             let ret = self.wait_impl(lock, Some(dur));
             if ret == Err(ParkError::Canceled) {
-                // don't set the poison flag
-                ::std::mem::forget(guard);
-                // release the mutex to let other run
-                mutex::unlock_mutex(lock);
+                // the cancel unwind is not a panic in the critical section
+                guard.unlock_without_poison();
                 // now we can safely go with the cancel panic
                 trigger_cancel_panic();
             }
-            (
-                mutex::guard_poison(&guard).get(),
-                WaitTimeoutResult(ret.is_err()),
-            )
+            (guard.poison_flag().get(), WaitTimeoutResult(ret.is_err()))
         };
         if poisoned {
             Err(PoisonError::new((guard, result)))
