@@ -92,18 +92,22 @@ impl<T> BlockNode<T> {
     }
 
     #[inline]
-    fn copy_to_bulk(&self, start: usize, end: usize) -> SmallVec<[T; BLOCK_SIZE]> {
-        let len = end - start;
+    fn copy_to_bulk(&self, start: usize, len: usize) -> SmallVec<[T; BLOCK_SIZE]> {
         let start = start & BLOCK_MASK;
         (start..start + len).map(|id| self.get(id)).collect()
     }
 }
 
-/// return the bulk end with in the block
+/// Return the end index and length of the next bulk within one block.
+///
+/// Indices are wrapped, so `end` may be numerically smaller than `start`
+/// after the queue index wraps around.
 #[inline]
-fn bulk_end(start: usize, end: usize) -> usize {
-    let block_end = (start + BLOCK_SIZE) & !BLOCK_MASK;
-    cmp::min(end, block_end)
+fn bulk_range(start: usize, end: usize) -> (usize, usize) {
+    let len = end.wrapping_sub(start);
+    let block_remaining = BLOCK_SIZE - (start & BLOCK_MASK);
+    let len = cmp::min(len, block_remaining);
+    (start.wrapping_add(len), len)
 }
 
 /// A position in a queue.
@@ -314,10 +318,8 @@ impl<T> Queue<T> {
         let head = unsafe { &*head_ptr };
 
         // only pop within a block
-        let end = bulk_end(index, push_index);
-        let value = head.copy_to_bulk(index, end);
-
-        let new_index = end;
+        let (new_index, len) = bulk_range(index, push_index);
+        let value = head.copy_to_bulk(index, len);
 
         // free the old block node
         if new_index & BLOCK_MASK == 0 {
@@ -466,6 +468,20 @@ impl<T> Drop for Queue<T> {
 mod tests {
     use super::*;
 
+    /// Create a queue whose head and tail are positioned at the last block
+    /// boundary before `usize::MAX`, so a few pushes cross the wrap point.
+    fn queue_at_wrap() -> Queue<usize> {
+        let q = Queue::new();
+        let start = usize::MAX - (BLOCK_SIZE - 1);
+        assert_eq!(start & BLOCK_MASK, 0);
+        assert_eq!(start.wrapping_add(BLOCK_SIZE), 0);
+        q.head.index.store(start, Ordering::Relaxed);
+        q.tail.index.store(start, Ordering::Relaxed);
+        let block = q.head.block.load(Ordering::Relaxed);
+        q.tail.block.store(block, Ordering::Relaxed);
+        q
+    }
+
     #[test]
     fn split_send_not_sync() {
         fn is_send<S: Send>() {}
@@ -526,6 +542,43 @@ mod tests {
         for (i, item) in vec.iter().enumerate() {
             assert_eq!(*item, i);
         }
+    }
+
+    #[test]
+    fn index_wrap_bulk_pop() {
+        let q = queue_at_wrap();
+        let total = BLOCK_SIZE + 3;
+        for i in 0..total {
+            q.push(i);
+        }
+        assert_eq!(q.len(), total);
+
+        let vec = q.bulk_pop();
+        assert_eq!(vec.len(), BLOCK_SIZE);
+        for (i, item) in vec.iter().enumerate() {
+            assert_eq!(*item, i);
+        }
+
+        let v = q.bulk_pop();
+        assert_eq!(
+            v.iter().copied().collect::<Vec<_>>(),
+            vec![BLOCK_SIZE, BLOCK_SIZE + 1, BLOCK_SIZE + 2]
+        );
+        assert_eq!(q.len(), 0);
+    }
+
+    #[test]
+    fn index_wrap_pop() {
+        let q = queue_at_wrap();
+        let total = BLOCK_SIZE + 3;
+        for i in 0..total {
+            q.push(i);
+        }
+        for i in 0..total {
+            assert_eq!(q.pop(), Some(i));
+        }
+        assert_eq!(q.pop(), None);
+        assert_eq!(q.len(), 0);
     }
 }
 
