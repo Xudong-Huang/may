@@ -4,14 +4,9 @@ use std::os::windows::io::AsRawSocket;
 use std::sync::Arc;
 
 use super::super::miow::{accept_complete, accept_overlapped, AcceptAddrsBuf};
-use super::super::{add_socket, co_io_result, EventData};
-#[cfg(feature = "io_cancel")]
-use crate::coroutine_impl::co_cancel_data;
+use super::super::{add_socket, co_io_result, submit_wait, EventData};
 use crate::coroutine_impl::{is_coroutine, CoroutineImpl, EventSource};
-#[cfg(feature = "io_cancel")]
-use crate::io::cancel::CancelIoData;
 use crate::net::{TcpListener, TcpStream};
-use crate::scheduler::get_scheduler;
 use crate::sync::delay_drop::DelayDrop;
 use windows_sys::Win32::Foundation::*;
 
@@ -71,31 +66,21 @@ impl<'a> TcpListenerAccept<'a> {
 impl EventSource for TcpListenerAccept<'_> {
     fn subscribe(&mut self, co: CoroutineImpl) {
         let _g = self.can_drop.delay_drop();
-        let s = get_scheduler();
-        #[cfg(feature = "io_cancel")]
-        let cancel = co_cancel_data(&co);
-        // we don't need to register the timeout here,
-        // prepare the co first
-        self.io_data.co.store(co);
-
-        // call the overlapped read API
-        co_try!(s, self.io_data.co.take().expect("can't get co"), unsafe {
-            accept_overlapped(
-                self.socket.as_raw_socket(),
-                self.ret.as_ref().expect("accept waiter already finished"),
-                &mut self.addr,
-                self.io_data.get_overlapped(),
-            )
-        });
-
-        #[cfg(feature = "io_cancel")]
-        {
-            // register the cancel io data
-            cancel.set_io(CancelIoData::new(&self.io_data));
-            // re-check the cancel status
-            if cancel.is_canceled() {
-                cancel.cancel();
-            }
-        }
+        // accept waits have no timeout
+        submit_wait(
+            &self.io_data,
+            co,
+            #[cfg(feature = "io_timeout")]
+            None,
+            |overlapped| unsafe {
+                accept_overlapped(
+                    self.socket.as_raw_socket(),
+                    self.ret.as_ref().expect("accept waiter already finished"),
+                    &mut self.addr,
+                    overlapped,
+                )
+                .map(|_| ())
+            },
+        );
     }
 }

@@ -6,14 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::super::miow::{connect_complete, connect_overlapped};
-use super::super::{add_socket, co_io_result, EventData, IoData};
-#[cfg(feature = "io_cancel")]
-use crate::coroutine_impl::co_cancel_data;
+use super::super::{add_socket, co_io_result, submit_wait, EventData, IoData};
 use crate::coroutine_impl::{is_coroutine, CoroutineImpl, EventSource};
-#[cfg(feature = "io_cancel")]
-use crate::io::cancel::CancelIoData;
 use crate::net::TcpStream;
-use crate::scheduler::get_scheduler;
 use crate::sync::delay_drop::DelayDrop;
 use windows_sys::Win32::Foundation::*;
 
@@ -104,43 +99,18 @@ impl TcpStreamConnect {
 impl EventSource for TcpStreamConnect {
     fn subscribe(&mut self, co: CoroutineImpl) {
         let _g = self.can_drop.delay_drop();
-        let s = get_scheduler();
-        #[cfg(feature = "io_cancel")]
-        let cancel = co_cancel_data(&co);
-        #[cfg(feature = "io_timeout")]
-        if let Some(dur) = self.timeout {
-            s.get_selector().add_io_timer(&self.io_data, dur);
-        }
-        self.io_data.co.store(co);
-
-        // call the overlapped connect API
         let stream = self
             .stream
             .as_ref()
             .expect("connect waiter already finished");
-        co_try!(s, self.io_data.co.take().expect("can't get co"), unsafe {
-            connect_overlapped(
-                stream.as_raw_socket(),
-                &self.addr,
-                &[],
-                self.io_data.get_overlapped(),
-            )
-        });
-
-        // a timer that fired while the request was being submitted could not
-        // cancel it yet, finish the cancellation now that it is pending; the
-        // `can_drop` guard keeps this frame alive until `subscribe` returns
-        #[cfg(feature = "io_timeout")]
-        self.io_data.cancel_if_timed_out();
-
-        #[cfg(feature = "io_cancel")]
-        {
-            // register the cancel io data
-            cancel.set_io(CancelIoData::new(&self.io_data));
-            // re-check the cancel status
-            if cancel.is_canceled() {
-                cancel.cancel();
-            }
-        }
+        submit_wait(
+            &self.io_data,
+            co,
+            #[cfg(feature = "io_timeout")]
+            self.timeout,
+            |overlapped| unsafe {
+                connect_overlapped(stream.as_raw_socket(), &self.addr, &[], overlapped).map(|_| ())
+            },
+        );
     }
 }

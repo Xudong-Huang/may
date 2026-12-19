@@ -8,6 +8,7 @@ use std::os::windows::io::{AsRawHandle, AsRawSocket, RawHandle, RawSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use socket2::SockAddr;
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Networking::WinSock::*;
@@ -649,17 +650,10 @@ pub unsafe fn connect_overlapped(
 /// Submit an overlapped `ConnectEx` request for an `AF_UNIX` socket.
 pub unsafe fn connect_unix_overlapped(
     socket: RawSocket,
-    addr: *const SOCKADDR_UN,
-    addr_len: u32,
+    addr: &SockAddr,
     overlapped: *mut OVERLAPPED,
 ) -> io::Result<Option<usize>> {
-    connect_ex_raw(
-        socket,
-        addr as *const SOCKADDR,
-        addr_len as i32,
-        &[],
-        overlapped,
-    )
+    connect_ex_raw(socket, addr.as_ptr().cast(), addr.len(), &[], overlapped)
 }
 
 pub fn connect_complete(socket: RawSocket) -> io::Result<()> {

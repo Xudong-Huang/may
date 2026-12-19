@@ -41,6 +41,14 @@ fn invalid_input(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
+#[cfg(feature = "io_timeout")]
+fn check_timeout(timeout: Option<Duration>) -> io::Result<()> {
+    if timeout == Some(Duration::ZERO) {
+        return Err(invalid_input("cannot set a 0 duration timeout"));
+    }
+    Ok(())
+}
+
 // TODO: once `std::os::windows::net` is stable (Rust 1.102) and the crate MSRV
 // allows it, use the std definitions of `SocketAddr`, `UnixStream`,
 // `UnixListener`, and `Incoming` instead of the local types.
@@ -86,32 +94,13 @@ impl SocketAddr {
         P: AsRef<Path>,
     {
         let path = path.as_ref();
-        let bytes = path
-            .to_str()
-            .ok_or_else(|| invalid_input("path must be valid UTF-8"))?
-            .as_bytes();
-        if bytes.len() >= SUN_PATH_LEN {
-            return Err(invalid_input("path too long"));
-        }
-        if bytes.contains(&0) {
+        // `SockAddr::unix` performs the same UTF-8 and length checks, but
+        // leaves embedded NUL bytes alone; they would silently truncate the
+        // path, so reject them here.
+        if path.to_str().is_some_and(|s| s.as_bytes().contains(&0)) {
             return Err(invalid_input("path must not contain NUL bytes"));
         }
-
-        let mut addr = SOCKADDR_UN {
-            sun_family: AF_UNIX,
-            ..Default::default()
-        };
-        // SAFETY: `bytes.len() < SUN_PATH_LEN` and `sun_path` is zeroed, so
-        // the path is copied into the buffer and remains NUL terminated.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                addr.sun_path.as_mut_ptr().cast(),
-                bytes.len(),
-            );
-        }
-        let len = (SUN_PATH_OFFSET + bytes.len() + 1) as u32;
-        Ok(SocketAddr { addr, len })
+        SocketAddr::from_sock_addr(&SockAddr::unix(path)?)
     }
 
     /// Returns the contents of this address if it is a pathname address.
@@ -132,10 +121,10 @@ impl SocketAddr {
 
     fn path_bytes(&self) -> Option<&[u8]> {
         let len = self.len as usize;
-        if len <= SUN_PATH_OFFSET || len > mem::size_of::<SOCKADDR_UN>() {
+        if len <= SUN_PATH_OFFSET || len > SUN_PATH_OFFSET + SUN_PATH_LEN {
             return None;
         }
-        let avail = (len - SUN_PATH_OFFSET).min(SUN_PATH_LEN);
+        let avail = len - SUN_PATH_OFFSET;
         // SAFETY: `sun_path` is initialized for at least `avail` bytes and
         // `avail <= SUN_PATH_LEN`; `u8` and `i8` have the same layout.
         let raw =
@@ -143,7 +132,7 @@ impl SocketAddr {
         // Windows returns the full-sized zeroed `SOCKADDR_UN` for unnamed
         // addresses. Abstract namespace addresses are not supported on
         // Windows, so a leading NUL always means unnamed here.
-        if raw.is_empty() || raw[0] == 0 {
+        if raw[0] == 0 {
             return None;
         }
         let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
@@ -174,7 +163,7 @@ impl SocketAddr {
         })
     }
 
-    fn to_sock_addr(self) -> SockAddr {
+    pub(crate) fn to_sock_addr(self) -> SockAddr {
         let mut storage = SockAddrStorage::zeroed();
         // SAFETY: `SOCKADDR_UN` fits in `SockAddrStorage` and all fields of
         // `addr` are initialized; `self.len` does not exceed its size.
@@ -185,19 +174,15 @@ impl SocketAddr {
     }
 }
 
-/// An address used to bind a socket without naming it on the filesystem.
-///
-/// `ConnectEx` requires the socket to be bound before the connect request is
-/// submitted, while a plain Unix `connect` leaves an unbound client socket
-/// unnamed automatically.
-pub(crate) fn unnamed_sock_addr() -> SockAddr {
-    let mut storage = SockAddrStorage::zeroed();
-    // SAFETY: `SOCKADDR_UN` fits in `SockAddrStorage` and the address family
-    // is the only field needed for an unnamed Unix address.
-    unsafe {
-        storage.view_as::<SOCKADDR_UN>().sun_family = AF_UNIX;
-        SockAddr::new(storage, SUN_PATH_OFFSET as _)
-    }
+/// Duplicates a socket for `try_clone`.
+fn try_clone_socket(socket: &Socket) -> io::Result<Socket> {
+    // A duplicated socket cannot be associated with another IOCP, but
+    // operations submitted on the duplicate still complete on the port of
+    // the original socket, so registering it is best-effort.
+    let dup = socket.try_clone()?;
+    dup.set_nonblocking(true)?;
+    io_impl::add_socket(&dup).ok();
+    Ok(dup)
 }
 
 /// A Unix stream socket usable from both coroutines and OS threads.
@@ -279,10 +264,7 @@ impl UnixStream {
     /// ```
     pub fn connect_addr(addr: &SocketAddr) -> io::Result<UnixStream> {
         let mut c = net_impl::UnixStreamConnect::new(addr)?;
-
-        if !c.check_connected()? {
-            yield_with_io(&c, c.is_coroutine);
-        }
+        yield_with_io(&c, c.is_coroutine);
         c.done()
     }
 
@@ -293,12 +275,7 @@ impl UnixStream {
     /// data, and options set on one stream will be propagated to the other
     /// stream.
     pub fn try_clone(&self) -> io::Result<UnixStream> {
-        // A duplicated socket cannot be associated with another IOCP, but
-        // operations submitted on the duplicate still complete on the port of
-        // the original socket, so registering it is best-effort.
-        let stream = self.sys.try_clone()?;
-        stream.set_nonblocking(true)?;
-        io_impl::add_socket(&stream).ok();
+        let stream = try_clone_socket(&self.sys)?;
         Ok(UnixStream {
             _io: io_impl::IoData::new(0),
             sys: stream,
@@ -328,9 +305,7 @@ impl UnixStream {
     /// method.
     #[cfg(feature = "io_timeout")]
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        if timeout == Some(Duration::ZERO) {
-            return Err(invalid_input("cannot set a 0 duration timeout"));
-        }
+        check_timeout(timeout)?;
         self.read_timeout.store(timeout);
         Ok(())
     }
@@ -342,9 +317,7 @@ impl UnixStream {
     /// method.
     #[cfg(feature = "io_timeout")]
     pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        if timeout == Some(Duration::ZERO) {
-            return Err(invalid_input("cannot set a 0 duration timeout"));
-        }
+        check_timeout(timeout)?;
         self.write_timeout.store(timeout);
         Ok(())
     }
@@ -554,12 +527,7 @@ impl UnixListener {
     /// object references. Both handles can be used to accept incoming
     /// connections and options set on one listener will affect the other.
     pub fn try_clone(&self) -> io::Result<UnixListener> {
-        // A duplicated socket cannot be associated with another IOCP, but
-        // operations submitted on the duplicate still complete on the port of
-        // the original socket, so registering it is best-effort.
-        let listener = self.sys.try_clone()?;
-        listener.set_nonblocking(true)?;
-        io_impl::add_socket(&listener).ok();
+        let listener = try_clone_socket(&self.sys)?;
         Ok(UnixListener {
             _io: io_impl::IoData::new(0),
             sys: listener,
