@@ -120,16 +120,13 @@ impl<T: io_impl::AsIoData> WaitIo for T {
         yield_with_io(&blocker, true);
 
         let flags = blocker.event_data.result().unwrap_or(0);
-        if blocker.event_data.cancel_reason() == CANCEL_WAKE {
-            // Consume the `Interrupted` error the dispatcher attached for
-            // non-wait_io adapters so it cannot leak into the next operation.
-            let _ = get_co_para();
-            return flags | WAKE_FLAG;
-        }
-        // A displaced concurrent wait is resumed with an error; `wait_io`
-        // has no error channel, so report it as a forced wake like the
-        // readiness backend does.
-        if get_co_para().is_some() {
+        // Consume the `Interrupted` error the dispatcher attached for
+        // non-wait_io adapters so it cannot leak into the next operation, and
+        // detect a displaced concurrent wait, which is resumed with an error;
+        // `wait_io` has no error channel, so report it as a forced wake like
+        // the readiness backend does.
+        let displaced = get_co_para().is_some();
+        if blocker.event_data.cancel_reason() == CANCEL_WAKE || displaced {
             flags | WAKE_FLAG
         } else {
             flags

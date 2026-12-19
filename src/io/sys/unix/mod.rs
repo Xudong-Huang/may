@@ -31,6 +31,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{fmt, io};
 
+#[cfg(feature = "io_cancel")]
+use crate::coroutine_impl::co_cancel_data;
 use crate::coroutine_impl::{run_coroutine, CoroutineImpl};
 use crate::io::thread::ASSOCIATED_IO_RET;
 use crate::likely::likely;
@@ -71,6 +73,64 @@ pub(crate) fn co_io_result(is_coroutine: bool) -> io::Result<()> {
         match err {
             None => Ok(()),
             Some(err) => Err(err),
+        }
+    }
+}
+
+/// Returns true if `err` is the nonblocking would-block error.
+#[inline]
+pub(crate) fn is_would_block(err: &io::Error) -> bool {
+    // raw_os_error is faster than kind
+    let raw = err.raw_os_error();
+    raw == Some(libc::EAGAIN) || raw == Some(libc::EWOULDBLOCK)
+}
+
+/// Rejects the zero duration that std's timeout setters reject.
+#[cfg(feature = "io_timeout")]
+#[inline]
+pub(crate) fn check_timeout(dur: Option<Duration>) -> io::Result<()> {
+    if dur == Some(Duration::ZERO) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot set a 0 duration timeout",
+        ));
+    }
+    Ok(())
+}
+
+/// Publish `co` as the waiter for `io_data` and register its cancellation.
+///
+/// This is the shared body of `EventSource::subscribe` for the readiness
+/// waiters. From the moment `publish_co` returns only the shared event data
+/// may be used: the resumed coroutine may drop or replace the `IoData`.
+#[inline]
+pub(crate) fn subscribe_io(
+    io_data: &IoData,
+    co: CoroutineImpl,
+    #[cfg(feature = "io_timeout")] timeout: Option<Duration>,
+) {
+    #[cfg(feature = "io_cancel")]
+    let cancel = co_cancel_data(&co);
+
+    let (event_data, wait) = io_data.publish_co(
+        co,
+        #[cfg(feature = "io_timeout")]
+        timeout,
+    );
+
+    // there is event, re-run the coroutine
+    if event_data.io_flag.load(Ordering::Acquire) != 0 {
+        event_data.fast_schedule(&wait);
+        return;
+    }
+
+    #[cfg(feature = "io_cancel")]
+    {
+        // register the cancel wait
+        cancel.set_io(wait);
+        // re-check the cancel status
+        if cancel.is_canceled() {
+            cancel.cancel();
         }
     }
 }

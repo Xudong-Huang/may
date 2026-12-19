@@ -6,11 +6,7 @@ use std::time::Duration;
 use io_uring::{opcode, types};
 
 use super::super::event::{co_io_result, EventData};
-#[cfg(feature = "io_cancel")]
-use crate::coroutine_impl::co_cancel_data;
 use crate::coroutine_impl::{is_coroutine, CoroutineImpl, EventSource};
-#[cfg(feature = "io_cancel")]
-use crate::io::sys::cancel::CancelIoData;
 use crate::io::AsIoData;
 use crate::scheduler::get_scheduler;
 use crate::sync::delay_drop::DelayDrop;
@@ -63,8 +59,6 @@ impl<'a> SocketRead<'a> {
 impl EventSource for SocketRead<'_> {
     fn subscribe(&mut self, co: CoroutineImpl) {
         let s = get_scheduler();
-        #[cfg(feature = "io_cancel")]
-        let cancel = co_cancel_data(&co);
         let _g = self.can_drop.delay_drop();
 
         // The timer is armed before submission so a zero-duration timeout
@@ -85,10 +79,7 @@ impl EventSource for SocketRead<'_> {
         .offset(u64::MAX)
         .build();
 
-        #[cfg(feature = "io_cancel")]
-        let event_data = submit_co!(s, &self.event_data, co, entry);
-        #[cfg(not(feature = "io_cancel"))]
-        submit_co!(s, &self.event_data, co, entry);
+        submit_wait!(s, &self.event_data, co, entry);
 
         #[cfg(test)]
         {
@@ -100,14 +91,6 @@ impl EventSource for SocketRead<'_> {
                 .take();
             if let Some(hook) = hook {
                 hook(&self.can_drop as *const _ as usize);
-            }
-        }
-
-        #[cfg(feature = "io_cancel")]
-        {
-            cancel.set_io(CancelIoData::new(&event_data));
-            if cancel.is_canceled() {
-                cancel.cancel();
             }
         }
     }

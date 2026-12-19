@@ -3,9 +3,7 @@ use std::sync::atomic::Ordering;
 #[cfg(feature = "io_timeout")]
 use std::time::Duration;
 
-use super::super::{co_io_result, from_nix_error, IoData};
-#[cfg(feature = "io_cancel")]
-use crate::coroutine_impl::co_cancel_data;
+use super::super::{co_io_result, from_nix_error, subscribe_io, IoData};
 use crate::coroutine_impl::{is_coroutine, CoroutineImpl, EventSource};
 use crate::io::AsIoData;
 use crate::yield_now::yield_with_io;
@@ -45,13 +43,8 @@ impl<'a> SocketPeek<'a> {
             // finish the read operation
             match recv(self.io_data.fd, self.buf, MsgFlags::MSG_PEEK) {
                 Ok(n) => return Ok(n),
-                Err(e) => {
-                    if e == nix::errno::Errno::EAGAIN {
-                        // do nothing
-                    } else {
-                        return Err(from_nix_error(e));
-                    }
-                }
+                Err(nix::errno::Errno::EAGAIN) => {}
+                Err(e) => return Err(from_nix_error(e)),
             }
 
             if self.io_data.io_flag.load(Ordering::Relaxed) != 0 {
@@ -66,34 +59,11 @@ impl<'a> SocketPeek<'a> {
 
 impl EventSource for SocketPeek<'_> {
     fn subscribe(&mut self, co: CoroutineImpl) {
-        #[cfg(feature = "io_cancel")]
-        let cancel = co_cancel_data(&co);
-        let io_data = self.io_data;
-
-        // the timer holds its own clone of the wait slot, so an immediate
-        // expiry still reaches the coroutine; after publishing, only use the
-        // shared event data, the resumed coroutine may drop the io data
-        let (event_data, wait) = io_data.publish_co(
+        subscribe_io(
+            self.io_data,
             co,
             #[cfg(feature = "io_timeout")]
             self.timeout,
         );
-        // till here the io may be done in other thread
-
-        // there is event, re-run the coroutine
-        if event_data.io_flag.load(Ordering::Acquire) != 0 {
-            #[allow(clippy::needless_return)]
-            return event_data.fast_schedule(&wait);
-        }
-
-        #[cfg(feature = "io_cancel")]
-        {
-            // register the cancel wait
-            cancel.set_io(wait);
-            // re-check the cancel status
-            if cancel.is_canceled() {
-                cancel.cancel();
-            }
-        }
     }
 }

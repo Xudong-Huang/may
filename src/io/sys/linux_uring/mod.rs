@@ -34,6 +34,45 @@ macro_rules! submit_co {
     }};
 }
 
+/// Submit the request with `submit_co!` and register the cancellation hook
+/// when the `io_cancel` feature is enabled.
+macro_rules! submit_wait {
+    ($s:expr, $event_data:expr, $co:expr, $entry:expr) => {{
+        #[cfg(feature = "io_cancel")]
+        let cancel = crate::coroutine_impl::co_cancel_data(&$co);
+        let event_data = submit_co!($s, $event_data, $co, $entry);
+        #[cfg(feature = "io_cancel")]
+        {
+            cancel.set_io(crate::io::sys::cancel::CancelIoData::new(&event_data));
+            if cancel.is_canceled() {
+                cancel.cancel();
+            }
+        }
+        event_data
+    }};
+}
+
+/// Returns true if `err` is the nonblocking would-block error.
+#[inline]
+pub(crate) fn is_would_block(err: &io::Error) -> bool {
+    // raw_os_error is faster than kind
+    let raw = err.raw_os_error();
+    raw == Some(libc::EAGAIN) || raw == Some(libc::EWOULDBLOCK)
+}
+
+/// Rejects the zero duration that std's timeout setters reject.
+#[cfg(feature = "io_timeout")]
+#[inline]
+pub(crate) fn check_timeout(dur: Option<std::time::Duration>) -> io::Result<()> {
+    if dur == Some(std::time::Duration::ZERO) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot set a 0 duration timeout",
+        ));
+    }
+    Ok(())
+}
+
 mod event;
 mod ring;
 mod selector;

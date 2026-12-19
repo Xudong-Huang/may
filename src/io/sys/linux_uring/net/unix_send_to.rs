@@ -8,11 +8,7 @@ use io_uring::{opcode, types};
 use socket2::SockAddr;
 
 use super::super::event::{co_io_result, EventData};
-#[cfg(feature = "io_cancel")]
-use crate::coroutine_impl::co_cancel_data;
 use crate::coroutine_impl::{is_coroutine, CoroutineImpl, EventSource};
-#[cfg(feature = "io_cancel")]
-use crate::io::sys::cancel::CancelIoData;
 use crate::io::AsIoData;
 use crate::os::unix::net::UnixDatagram;
 use crate::scheduler::get_scheduler;
@@ -22,7 +18,7 @@ pub struct UnixSendTo<'a> {
     _buf: &'a [u8],
     addr: SockAddr,
     iov: libc::iovec,
-    msg: Option<libc::msghdr>,
+    msg: libc::msghdr,
     #[cfg(feature = "io_timeout")]
     timeout: Option<Duration>,
     pub(crate) is_coroutine: bool,
@@ -38,7 +34,7 @@ impl<'a> UnixSendTo<'a> {
                 iov_base: buf.as_ptr() as *mut libc::c_void,
                 iov_len: buf.len(),
             },
-            msg: None,
+            msg: unsafe { std::mem::zeroed() },
             #[cfg(feature = "io_timeout")]
             timeout: socket.0.write_timeout().unwrap(),
             is_coroutine: is_coroutine(),
@@ -53,38 +49,22 @@ impl<'a> UnixSendTo<'a> {
 impl EventSource for UnixSendTo<'_> {
     fn subscribe(&mut self, co: CoroutineImpl) {
         let s = get_scheduler();
-        #[cfg(feature = "io_cancel")]
-        let cancel = co_cancel_data(&co);
 
         #[cfg(feature = "io_timeout")]
         if let Some(dur) = self.timeout {
             s.get_selector().add_io_timer(&self.event_data, dur);
         }
 
-        let addr_ptr = self.addr.as_ptr() as *mut libc::c_void;
-        let addr_len = self.addr.len();
-        let iov_ptr = &mut self.iov as *mut libc::iovec;
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_name = addr_ptr;
-        msg.msg_namelen = addr_len;
-        msg.msg_iov = iov_ptr;
-        msg.msg_iovlen = 1;
-        self.msg = Some(msg);
+        self.msg.msg_name = self.addr.as_ptr() as *mut libc::c_void;
+        self.msg.msg_namelen = self.addr.len();
+        self.msg.msg_iov = &mut self.iov as *mut libc::iovec;
+        self.msg.msg_iovlen = 1;
+        let entry = opcode::SendMsg::new(
+            types::Fd(self.event_data.fd()),
+            &self.msg as *const libc::msghdr,
+        )
+        .build();
 
-        let msg_ptr = self.msg.as_ref().expect("just stored") as *const libc::msghdr;
-        let entry = opcode::SendMsg::new(types::Fd(self.event_data.fd()), msg_ptr).build();
-
-        #[cfg(feature = "io_cancel")]
-        let event_data = submit_co!(s, &self.event_data, co, entry);
-        #[cfg(not(feature = "io_cancel"))]
-        submit_co!(s, &self.event_data, co, entry);
-
-        #[cfg(feature = "io_cancel")]
-        {
-            cancel.set_io(CancelIoData::new(&event_data));
-            if cancel.is_canceled() {
-                cancel.cancel();
-            }
-        }
+        submit_wait!(s, &self.event_data, co, entry);
     }
 }

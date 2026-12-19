@@ -5,8 +5,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-#[cfg(feature = "io_cancel")]
-use crate::coroutine_impl::co_cancel_data;
+use super::subscribe_io;
 use crate::coroutine_impl::{CoroutineImpl, EventSource};
 use crate::io as io_impl;
 use crate::yield_now::{get_co_para, yield_with_io};
@@ -27,30 +26,13 @@ impl<'a> RawIoBlock<'a> {
 
 impl EventSource for RawIoBlock<'_> {
     fn subscribe(&mut self, co: CoroutineImpl) {
-        #[cfg(feature = "io_cancel")]
-        let cancel = co_cancel_data(&co);
-        let io_data = self.io_data;
         // this wait has no timeout
-        let (event_data, wait) = io_data.publish_co(
+        subscribe_io(
+            self.io_data,
             co,
             #[cfg(feature = "io_timeout")]
             None,
         );
-        // there is event, re-run the coroutine
-        if event_data.io_flag.load(Ordering::Acquire) != 0 {
-            #[allow(clippy::needless_return)]
-            return event_data.fast_schedule(&wait);
-        }
-
-        #[cfg(feature = "io_cancel")]
-        {
-            // register the cancel wait
-            cancel.set_io(wait);
-            // re-check the cancel status
-            if cancel.is_canceled() {
-                cancel.cancel();
-            }
-        }
     }
 }
 

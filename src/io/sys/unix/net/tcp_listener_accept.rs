@@ -2,9 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 
-use super::super::{add_socket, co_io_result, IoData};
-#[cfg(feature = "io_cancel")]
-use crate::coroutine_impl::co_cancel_data;
+use super::super::{add_socket, co_io_result, is_would_block, subscribe_io, IoData};
 use crate::coroutine_impl::{is_coroutine, CoroutineImpl, EventSource};
 use crate::io::AsIoData;
 use crate::net::{TcpListener, TcpStream};
@@ -37,15 +35,8 @@ impl<'a> TcpListenerAccept<'a> {
                     s.set_nonblocking(true)?;
                     return add_socket(&s).map(|io| (TcpStream::from_stream(s, io), a));
                 }
-                Err(e) => {
-                    // raw_os_error is faster than kind
-                    let raw_err = e.raw_os_error();
-                    if raw_err == Some(libc::EAGAIN) || raw_err == Some(libc::EWOULDBLOCK) {
-                        // do nothing here
-                    } else {
-                        return Err(e);
-                    }
-                }
+                Err(e) if is_would_block(&e) => {}
+                Err(e) => return Err(e),
             }
 
             if self.io_data.io_flag.load(Ordering::Relaxed) != 0 {
@@ -60,30 +51,12 @@ impl<'a> TcpListenerAccept<'a> {
 
 impl EventSource for TcpListenerAccept<'_> {
     fn subscribe(&mut self, co: CoroutineImpl) {
-        #[cfg(feature = "io_cancel")]
-        let cancel = co_cancel_data(&co);
-        let io_data = self.io_data;
         // accept waits have no timeout
-        let (event_data, wait) = io_data.publish_co(
+        subscribe_io(
+            self.io_data,
             co,
             #[cfg(feature = "io_timeout")]
             None,
         );
-
-        // there is event happened
-        if event_data.io_flag.load(Ordering::Acquire) != 0 {
-            #[allow(clippy::needless_return)]
-            return event_data.fast_schedule(&wait);
-        }
-
-        #[cfg(feature = "io_cancel")]
-        {
-            // register the cancel wait
-            cancel.set_io(wait);
-            // re-check the cancel status
-            if cancel.is_canceled() {
-                cancel.cancel();
-            }
-        }
     }
 }

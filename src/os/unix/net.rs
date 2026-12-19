@@ -12,10 +12,9 @@ use std::path::Path;
 #[cfg(feature = "io_timeout")]
 use std::time::Duration;
 
-use crate::coroutine_impl::is_coroutine;
 use crate::io::split_io::{SplitIo, SplitReader, SplitWriter};
-use crate::io::sys::mod_socket;
 use crate::io::sys::net as net_impl;
+use crate::io::sys::{is_would_block, mod_socket};
 use crate::io::CoIo;
 use crate::io::{self as io_impl, AsIoData};
 use crate::yield_now::yield_with_io;
@@ -72,11 +71,6 @@ impl UnixStream {
     /// };
     /// ```
     pub fn connect<P: AsRef<Path>>(path: P) -> io::Result<UnixStream> {
-        if !is_coroutine() {
-            let stream = net::UnixStream::connect(path)?;
-            return Ok(UnixStream(CoIo::new(stream)?));
-        }
-
         let mut c = net_impl::UnixStreamConnect::new(path)?;
 
         if !c.check_connected()? {
@@ -174,7 +168,6 @@ impl UnixStream {
     /// ```
     #[cfg(feature = "io_timeout")]
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        // self.0.inner().set_read_timeout(timeout)?;
         self.0.set_read_timeout(timeout)
     }
 
@@ -195,7 +188,6 @@ impl UnixStream {
     /// ```
     #[cfg(feature = "io_timeout")]
     pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.0.inner().set_write_timeout(timeout)?;
         self.0.set_write_timeout(timeout)
     }
 
@@ -294,12 +286,6 @@ impl io::Read for UnixStream {
     }
 }
 
-// impl<'a> io::Read for &'a UnixStream {
-//     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-//         (&self.0).read(buf)
-//     }
-// }
-
 impl io::Write for UnixStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.0.write(buf)
@@ -309,16 +295,6 @@ impl io::Write for UnixStream {
         self.0.flush()
     }
 }
-
-// impl<'a> io::Write for &'a UnixStream {
-//     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-//         (&self.0).write(buf)
-//     }
-
-//     fn flush(&mut self) -> io::Result<()> {
-//         (&self.0).flush()
-//     }
-// }
 
 impl AsRawFd for UnixStream {
     fn as_raw_fd(&self) -> RawFd {
@@ -438,15 +414,8 @@ impl UnixListener {
         self.0.io_reset();
         match self.0.inner().accept() {
             Ok((s, a)) => return Ok((UnixStream(CoIo::new(s)?), a)),
-            Err(e) => {
-                // raw_os_error is faster than kind
-                let raw_err = e.raw_os_error();
-                if raw_err == Some(libc::EAGAIN) || raw_err == Some(libc::EWOULDBLOCK) {
-                    // do nothing here
-                } else {
-                    return Err(e);
-                }
-            }
+            Err(e) if is_would_block(&e) => {}
+            Err(e) => return Err(e),
         }
 
         let a = net_impl::UnixListenerAccept::new(self)?;
@@ -811,15 +780,8 @@ impl UnixDatagram {
         // this is an earlier return try for nonblocking read
         match self.0.inner().recv_from(buf) {
             Ok(n) => return Ok(n),
-            Err(e) => {
-                // raw_os_error is faster than kind
-                let raw_err = e.raw_os_error();
-                if raw_err == Some(libc::EAGAIN) || raw_err == Some(libc::EWOULDBLOCK) {
-                    // do nothing here
-                } else {
-                    return Err(e);
-                }
-            }
+            Err(e) if is_would_block(&e) => {}
+            Err(e) => return Err(e),
         }
 
         #[cfg_attr(not(all(target_os = "linux", feature = "io_uring")), allow(unused_mut))]
@@ -846,15 +808,8 @@ impl UnixDatagram {
         // this is an earlier return try for nonblocking read
         match self.0.inner().recv(buf) {
             Ok(n) => return Ok(n),
-            Err(e) => {
-                // raw_os_error is faster than kind
-                let raw_err = e.raw_os_error();
-                if raw_err == Some(libc::EAGAIN) || raw_err == Some(libc::EWOULDBLOCK) {
-                    // do nothing here
-                } else {
-                    return Err(e);
-                }
-            }
+            Err(e) if is_would_block(&e) => {}
+            Err(e) => return Err(e),
         }
 
         let reader = net_impl::SocketRead::new(
@@ -891,15 +846,8 @@ impl UnixDatagram {
         // this is an earlier return try for nonblocking read
         match self.0.inner().send_to(buf, path.as_ref()) {
             Ok(n) => return Ok(n),
-            Err(e) => {
-                // raw_os_error is faster than kind
-                let raw_err = e.raw_os_error();
-                if raw_err == Some(libc::EAGAIN) || raw_err == Some(libc::EWOULDBLOCK) {
-                    // do nothing here
-                } else {
-                    return Err(e);
-                }
-            }
+            Err(e) if is_would_block(&e) => {}
+            Err(e) => return Err(e),
         }
 
         let writer = net_impl::UnixSendTo::new(self, buf, path.as_ref())?;
@@ -928,15 +876,8 @@ impl UnixDatagram {
         // this is an earlier return try for nonblocking write
         match self.0.inner().send(buf) {
             Ok(n) => return Ok(n),
-            Err(e) => {
-                // raw_os_error is faster than kind
-                let raw_err = e.raw_os_error();
-                if raw_err == Some(libc::EAGAIN) || raw_err == Some(libc::EWOULDBLOCK) {
-                    // do nothing here
-                } else {
-                    return Err(e);
-                }
-            }
+            Err(e) if is_would_block(&e) => {}
+            Err(e) => return Err(e),
         }
 
         let writer = net_impl::SocketWrite::new(
@@ -969,7 +910,6 @@ impl UnixDatagram {
     /// ```
     #[cfg(feature = "io_timeout")]
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.0.inner().set_read_timeout(timeout)?;
         self.0.set_read_timeout(timeout)
     }
 
@@ -994,7 +934,6 @@ impl UnixDatagram {
     /// ```
     #[cfg(feature = "io_timeout")]
     pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.0.inner().set_write_timeout(timeout)?;
         self.0.set_write_timeout(timeout)
     }
 

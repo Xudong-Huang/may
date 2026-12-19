@@ -4,9 +4,7 @@ use std::sync::atomic::Ordering;
 #[cfg(feature = "io_timeout")]
 use std::time::Duration;
 
-use super::super::{add_socket, co_io_result, IoData};
-#[cfg(feature = "io_cancel")]
-use crate::coroutine_impl::co_cancel_data;
+use super::super::{add_socket, co_io_result, subscribe_io, IoData};
 use crate::coroutine_impl::{is_coroutine, CoroutineImpl, EventSource};
 use crate::io::CoIo;
 use crate::os::unix::net::UnixStream;
@@ -89,32 +87,11 @@ impl UnixStreamConnect {
 
 impl EventSource for UnixStreamConnect {
     fn subscribe(&mut self, co: CoroutineImpl) {
-        #[cfg(feature = "io_cancel")]
-        let cancel = co_cancel_data(&co);
-
-        // the timer holds its own clone of the wait slot, so an immediate
-        // expiry still reaches the coroutine; after publishing, only use the
-        // shared event data, the resumed coroutine may take the io data
-        let (event_data, wait) = self.io_data.publish_co(
+        subscribe_io(
+            &self.io_data,
             co,
             #[cfg(feature = "io_timeout")]
             Some(Duration::from_secs(2)),
         );
-
-        // there is event, re-run the coroutine
-        if event_data.io_flag.load(Ordering::Acquire) != 0 {
-            #[allow(clippy::needless_return)]
-            return event_data.fast_schedule(&wait);
-        }
-
-        #[cfg(feature = "io_cancel")]
-        {
-            // register the cancel wait
-            cancel.set_io(wait);
-            // re-check the cancel status
-            if cancel.is_canceled() {
-                cancel.cancel();
-            }
-        }
     }
 }

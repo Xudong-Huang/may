@@ -7,11 +7,7 @@ use std::time::Duration;
 use io_uring::{opcode, types};
 
 use super::super::event::{co_io_result, EventData};
-#[cfg(feature = "io_cancel")]
-use crate::coroutine_impl::co_cancel_data;
 use crate::coroutine_impl::{is_coroutine, CoroutineImpl, EventSource};
-#[cfg(feature = "io_cancel")]
-use crate::io::sys::cancel::CancelIoData;
 use crate::io::AsIoData;
 use crate::scheduler::get_scheduler;
 
@@ -58,8 +54,6 @@ impl<'a> SocketWriteVectored<'a> {
 impl EventSource for SocketWriteVectored<'_> {
     fn subscribe(&mut self, co: CoroutineImpl) {
         let s = get_scheduler();
-        #[cfg(feature = "io_cancel")]
-        let cancel = co_cancel_data(&co);
 
         #[cfg(feature = "io_timeout")]
         if let Some(dur) = self.timeout {
@@ -74,17 +68,6 @@ impl EventSource for SocketWriteVectored<'_> {
         .offset(u64::MAX)
         .build();
 
-        #[cfg(feature = "io_cancel")]
-        let event_data = submit_co!(s, &self.event_data, co, entry);
-        #[cfg(not(feature = "io_cancel"))]
-        submit_co!(s, &self.event_data, co, entry);
-
-        #[cfg(feature = "io_cancel")]
-        {
-            cancel.set_io(CancelIoData::new(&event_data));
-            if cancel.is_canceled() {
-                cancel.cancel();
-            }
-        }
+        submit_wait!(s, &self.event_data, co, entry);
     }
 }

@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use self::io_impl::co_io_err::Error;
 use self::io_impl::net as net_impl;
-use super::from_nix_error;
+#[cfg(feature = "io_timeout")]
+use super::check_timeout;
+use super::{from_nix_error, is_would_block};
 use crate::io as io_impl;
 #[cfg(feature = "io_timeout")]
 use crate::sync::atomic_dur::AtomicDuration;
@@ -147,6 +149,7 @@ impl<T: AsRawFd> CoIo<T> {
     /// set read timeout
     #[cfg(feature = "io_timeout")]
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        check_timeout(dur)?;
         self.read_timeout.store(dur);
         Ok(())
     }
@@ -154,6 +157,7 @@ impl<T: AsRawFd> CoIo<T> {
     /// set write timeout
     #[cfg(feature = "io_timeout")]
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        check_timeout(dur)?;
         self.write_timeout.store(dur);
         Ok(())
     }
@@ -167,13 +171,8 @@ impl<T: AsRawFd> CoIo<T> {
         // it's useful for server but not necessary for client
         match recv(self.io.fd, buf, MsgFlags::MSG_PEEK) {
             Ok(n) => return Ok(n),
-            Err(e) => {
-                if e == nix::errno::Errno::EAGAIN {
-                    // do nothing
-                } else {
-                    return Err(from_nix_error(e));
-                }
-            }
+            Err(nix::errno::Errno::EAGAIN) => {}
+            Err(e) => return Err(from_nix_error(e)),
         }
 
         let reader = net_impl::SocketPeek::new(
@@ -194,15 +193,8 @@ impl<T: AsRawFd + Read> Read for CoIo<T> {
         // it's useful for server but not necessary for client
         match self.inner.read(buf) {
             Ok(n) => return Ok(n),
-            Err(e) => {
-                // raw_os_error is faster than kind
-                let raw_err = e.raw_os_error();
-                if raw_err == Some(libc::EAGAIN) || raw_err == Some(libc::EWOULDBLOCK) {
-                    // do nothing here
-                } else {
-                    return Err(e);
-                }
-            }
+            Err(e) if is_would_block(&e) => {}
+            Err(e) => return Err(e),
         }
 
         let reader = net_impl::SocketRead::new(
@@ -222,15 +214,8 @@ impl<T: AsRawFd + Write> Write for CoIo<T> {
         // this is an earlier return try for nonblocking write
         match self.inner.write(buf) {
             Ok(n) => return Ok(n),
-            Err(e) => {
-                // raw_os_error is faster than kind
-                let raw_err = e.raw_os_error();
-                if raw_err == Some(libc::EAGAIN) || raw_err == Some(libc::EWOULDBLOCK) {
-                    // do nothing here
-                } else {
-                    return Err(e);
-                }
-            }
+            Err(e) if is_would_block(&e) => {}
+            Err(e) => return Err(e),
         }
 
         let writer = net_impl::SocketWrite::new(
