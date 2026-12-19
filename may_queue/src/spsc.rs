@@ -225,11 +225,15 @@ impl<T> Queue<T> {
         self.tail.index.store(new_index, Ordering::Release);
     }
 
-    /// peek the head
+    /// Peek at the head value without popping it.
     ///
     /// # Safety
     ///
-    /// not safe if you pop out the head value when hold the data ref
+    /// The caller must be the sole consumer: no `pop`, `bulk_pop`, `peek`, or
+    /// other mutation of the queue may be in progress concurrently (the head
+    /// position is read with unsynchronized loads). The returned reference is
+    /// invalidated by a subsequent `pop` or `bulk_pop` of the head value; it
+    /// must not be used after that value has been popped.
     pub unsafe fn peek(&self) -> Option<&T> {
         let index = self.head.index.unsync_load();
         let push_index = self.tail.index.load(Ordering::Acquire);
@@ -270,7 +274,10 @@ impl<T> Queue<T> {
         Some(v)
     }
 
-    /// get the size of queue
+    /// Get the size of the queue.
+    ///
+    /// The result is approximate when the producer and consumer run
+    /// concurrently: the head and tail indices are loaded separately.
     #[inline]
     pub fn len(&self) -> usize {
         let pop_index = self.head.index.load(Ordering::Relaxed);
@@ -278,13 +285,21 @@ impl<T> Queue<T> {
         push_index.wrapping_sub(pop_index)
     }
 
-    /// if the queue is empty
+    /// Check if the queue is empty.
+    ///
+    /// The result is approximate when the producer and consumer run
+    /// concurrently.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    // bulk pop as much as possible
+    /// Pop all the currently available values, up to one block's worth.
+    ///
+    /// The returned `SmallVec` stores up to `BLOCK_SIZE` values inline, so
+    /// calling this with a large `T` on a small stack can use
+    /// `size_of::<T>() * BLOCK_SIZE` bytes of stack. Use [`Self::pop`] one
+    /// item at a time when stack space is tight.
     pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         // self.bulk_pop_expect(0, vec)
         let index = unsafe { self.head.index.unsync_load() };
@@ -372,7 +387,11 @@ impl<T> Receiver<T> {
         self.queue.pop()
     }
 
-    /// pop all the currently available values
+    /// Pop all the currently available values, up to one block's worth.
+    ///
+    /// Like [`Queue::bulk_pop`], up to `BLOCK_SIZE` values are returned inline
+    /// in the `SmallVec`, which can use a large amount of stack for a large
+    /// `T`.
     pub fn bulk_pop(&mut self) -> SmallVec<[T; BLOCK_SIZE]> {
         self.queue.bulk_pop()
     }
