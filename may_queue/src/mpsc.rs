@@ -158,14 +158,21 @@ impl<T> Position<T> {
     }
 }
 
+/// Multi-producer tail position. `index` is the monotonic next-push index
+/// (top bit is `TAIL_SWITCH` while moving blocks) and is the only field used
+/// in the CAS; `block` is a hint for the current block.
+#[derive(Debug)]
+struct Tail<T> {
+    index: CachePadded<AtomicUsize>,
+    block: CachePadded<AtomicPtr<BlockNode<T>>>,
+}
+
 /// mpsc unbounded queue
 #[derive(Debug)]
 pub struct Queue<T> {
     // -----------------------------------------
     // use for push
-    // `index` is the monotonic next-push index (top bit is TAIL_SWITCH while
-    // moving blocks); `block` is the current tail block hint.
-    tail: CachePadded<Position<T>>,
+    tail: Tail<T>,
 
     // ----------------------------------------
     // use for pop
@@ -193,7 +200,10 @@ impl<T> Queue<T> {
             .store(next_block, Ordering::Relaxed);
         Queue {
             head: Position::new(init_block),
-            tail: Position::new(init_block).into(),
+            tail: Tail {
+                index: AtomicUsize::new(0).into(),
+                block: AtomicPtr::new(init_block).into(),
+            },
             old_block: AtomicPtr::new(ptr::null_mut()),
             _marker: PhantomData,
         }
@@ -235,11 +245,9 @@ impl<T> Queue<T> {
             ) {
                 Ok(_) => {
                     let block = unsafe { &*block_ptr };
-                    // set the data
-                    block.set(id, v);
                     if id == BLOCK_MASK {
-                        // The consumer cannot finish the next block until the
-                        // switch is cleared, so the old block stays alive here.
+                        // Move the tail first so other producers can proceed,
+                        // and publish this last slot after releasing the switch.
                         let new_block = BlockNode::new_box();
                         let next_block = block.wait_next_block();
                         // install the next-next block
@@ -249,6 +257,8 @@ impl<T> Queue<T> {
                         self.tail.block.store(next_block, Ordering::Relaxed);
                         self.tail.index.store(new_index, Ordering::Release);
                     }
+                    // set the data
+                    block.set(id, v);
                     return;
                 }
                 Err(old) => {
