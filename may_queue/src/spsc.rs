@@ -70,8 +70,6 @@ impl<T> BlockNode<T> {
             let data = self.data.get_unchecked(index & BLOCK_MASK);
             data.value.get().write(MaybeUninit::new(v));
         }
-        // make sure the data is stored before the index is updated
-        std::sync::atomic::fence(Ordering::Release);
     }
 
     /// peek the indexed value
@@ -223,6 +221,7 @@ impl<T> Queue<T> {
             self.tail.block.store(new_tail, Ordering::Relaxed);
         }
 
+        // commit the push, this also publishes the stored value
         self.tail.index.store(new_index, Ordering::Release);
     }
 

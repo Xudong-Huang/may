@@ -1,5 +1,6 @@
 ## Unreleased
 
+* remove the redundant release fence from `spsc` pushes; the release store on `tail.index` already publishes the slot write
 * fix the unused `std::ptr` import warning when `may_queue` is built without the `inner_cache` feature
 * document the full safety contract of `spsc::Queue::peek`, note that `spsc::Queue::len`/`is_empty` are approximate under concurrency, and warn about the inline `SmallVec` stack cost of `spsc::bulk_pop`
 * make `may_queue::spsc::Queue` `!Sync` so safe code cannot run multiple producers or consumers, and implement `Send` for the split `Sender`/`Receiver` halves for any `T: Send`
