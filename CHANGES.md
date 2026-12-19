@@ -1,5 +1,6 @@
 ## Unreleased
 
+* remove the unused `mpsc_list` module
 * add `Sender`/`Receiver` split halves and `channel` to `spmc`: the non-cloneable `Sender` pushes through `&mut self`, while the cloneable `Receiver` supports concurrent `pop`/`bulk_pop`
 * add `Sender`/`Receiver` split halves and `channel` to `mpsc`: `Sender` is cloneable, `Send`, and `Sync` for `T: Send`, while `Receiver` is `!Sync` and exposes safe `pop`/`bulk_pop`/`peek`
 * remove the consumer-only `mpsc::Queue::peek` API and its private block helper
