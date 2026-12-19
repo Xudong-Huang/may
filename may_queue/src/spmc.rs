@@ -102,25 +102,10 @@ impl<T> BlockNode<T> {
     }
 }
 
-/// A position in a queue.
-#[derive(Debug)]
-struct Position<T> {
-    /// The index in the queue.
-    index: AtomicUsize,
-
-    /// The block in the linked list.
-    block: AtomicPtr<BlockNode<T>>,
-}
-
-impl<T> Position<T> {
-    fn new(block: *mut BlockNode<T>) -> Self {
-        Position {
-            index: AtomicUsize::new(0),
-            block: AtomicPtr::new(block),
-        }
-    }
-}
-
+/// A packed position in the queue: block pointer plus slot index.
+///
+/// The block pointer is guaranteed to be aligned to `BLOCK_SIZE`, so the low
+/// `BLOCK_SHIFT` bits are free to store the index within the block.
 #[derive(Debug)]
 struct BlockPtr<T>(AtomicPtr<BlockNode<T>>);
 
@@ -151,7 +136,7 @@ pub struct Queue<T> {
 
     // -----------------------------------------
     // use for push
-    tail: CachePadded<Position<T>>,
+    tail: CachePadded<BlockPtr<T>>,
 
     /// Indicates that dropping a `Queue<T>` may drop values of type `T`.
     _marker: PhantomData<T>,
@@ -166,44 +151,46 @@ impl<T> Queue<T> {
         let init_block = BlockNode::<T>::new(0);
         Queue {
             head: BlockPtr::new(init_block).into(),
-            tail: Position::new(init_block).into(),
+            tail: BlockPtr::new(init_block).into(),
             _marker: PhantomData,
         }
     }
 
     /// push a value to the back of queue
     pub fn push(&self, v: T) {
-        let tail = unsafe { &*self.tail.block.unsync_load() };
-        let push_index = unsafe { self.tail.index.unsync_load() };
+        // the producer is the only writer of the tail
+        let tail = unsafe { self.tail.0.unsync_load() };
+        let (block_ptr, id) = BlockPtr::unpack(tail);
+        let block = unsafe { &*block_ptr };
         // store the data
-        tail.set(push_index, v);
-        // need this to make sure the data is stored before the index is updated
-        std::sync::atomic::fence(Ordering::Release);
+        block.set(id, v);
 
-        // alloc new block node if the tail is full
-        let new_index = push_index.wrapping_add(1);
-        if new_index & BLOCK_MASK == 0 {
-            let new_tail = BlockNode::new(new_index);
-            // when other thread access next, we already Acquire the container node
-            tail.next.store(new_tail, Ordering::Release);
-            self.tail.block.store(new_tail, Ordering::Relaxed);
-        }
+        let new_tail = if id == BLOCK_MASK {
+            // alloc new block node if the tail is full
+            let new_index = block.start.load(Ordering::Relaxed) + BLOCK_SIZE;
+            let new_block = BlockNode::new(new_index);
+            // publish the next block before the tail moves into it
+            block.next.store(new_block, Ordering::Release);
+            BlockPtr::pack(new_block, 0)
+        } else {
+            BlockPtr::pack(block_ptr, id + 1)
+        };
 
-        // commit the push
-        self.tail.index.store(new_index, Ordering::Release);
+        // commit the push, this also publishes the stored value
+        self.tail.0.store(new_tail, Ordering::Release);
     }
 
     /// pop from the queue, if it's empty return None
     pub fn pop(&self) -> Option<T> {
         let backoff = Backoff::new();
         let mut head = self.head.0.load(Ordering::Acquire);
-        let mut push_index = self.tail.index.load(Ordering::Acquire);
-        let mut tail_block = self.tail.block.load(Ordering::Acquire);
+        let mut tail = self.tail.0.load(Ordering::Acquire);
 
         loop {
             head = head.map_addr(|a| a & !(1 << 63));
             let (block, id) = BlockPtr::unpack(head);
-            if std::ptr::eq(block, tail_block) && id >= (push_index & BLOCK_MASK) {
+            let (tail_block, tail_id) = BlockPtr::unpack(tail);
+            if std::ptr::eq(block, tail_block) && id >= tail_id {
                 return None;
             }
 
@@ -224,25 +211,11 @@ impl<T> Queue<T> {
                     // the block may be stale before the CAS, only deref it after success
                     let block_ptr = block;
                     let block = unsafe { &*block_ptr };
-                    let block_start = block.start.load(Ordering::Relaxed);
-                    let pop_index = block_start + id;
                     if id == BLOCK_MASK {
-                        push_index = self.tail.index.load(Ordering::Acquire);
-                        // we need to check if there is enough data
-                        if pop_index >= push_index {
-                            // recover the old head, and return None
-                            self.head.0.store(head, Ordering::Release);
-                            return None;
-                        }
-
+                        // the tail is in a later block, so this block is full
+                        // and its next block has already been published
                         let next = block.next.load(Ordering::Acquire);
                         self.head.0.store(next, Ordering::Release);
-                    } else {
-                        // we have to wait if there is enough data
-                        // if no any more produce, this will be a dead loop
-                        while pop_index >= self.tail.index.load(Ordering::Acquire) {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
                     }
                     // get the data
                     let v = block.get(id);
@@ -256,8 +229,7 @@ impl<T> Queue<T> {
                 Err(i) => {
                     head = i;
                     backoff.spin();
-                    push_index = self.tail.index.load(Ordering::Acquire);
-                    tail_block = self.tail.block.load(Ordering::Acquire);
+                    tail = self.tail.0.load(Ordering::Acquire);
                 }
             }
         }
@@ -267,14 +239,14 @@ impl<T> Queue<T> {
     fn local_pop(&self) -> Option<T> {
         let backoff = Backoff::new();
         let mut head = self.head.0.load(Ordering::Acquire);
-        // this is used for local pop, we can sure that push_index is not changed
-        let push_index = unsafe { self.tail.index.unsync_load() };
-        let tail_block = unsafe { self.tail.block.unsync_load() };
+        // local pop only runs on the producer thread, so the tail is not changed
+        let tail = unsafe { self.tail.0.unsync_load() };
+        let (tail_block, tail_id) = BlockPtr::unpack(tail);
 
         loop {
             head = head.map_addr(|a| a & !(1 << 63));
             let (block, id) = BlockPtr::unpack(head);
-            if std::ptr::eq(block, tail_block) && id >= (push_index & BLOCK_MASK) {
+            if std::ptr::eq(block, tail_block) && id >= tail_id {
                 return None;
             }
 
@@ -295,27 +267,11 @@ impl<T> Queue<T> {
                     // the block may be stale before the CAS, only deref it after success
                     let block_ptr = block;
                     let block = unsafe { &*block_ptr };
-                    let block_start = block.start.load(Ordering::Relaxed);
-                    let pop_index = block_start + id;
                     if id == BLOCK_MASK {
-                        // we need to check if there is enough data
-                        if pop_index >= push_index {
-                            // recover the old head, and return None
-                            self.head.0.store(head, Ordering::Release);
-                            return None;
-                        }
+                        // the tail is in a later block, so this block is full
+                        // and its next block has already been published
                         let next = block.next.load(Ordering::Acquire);
                         self.head.0.store(next, Ordering::Release);
-                    } else if pop_index >= push_index {
-                        // pop_index never exceed push_index
-                        assert_eq!(pop_index, push_index);
-                        // advance the push index and this slot is ignored
-                        self.tail.index.store(push_index + 1, Ordering::Relaxed);
-                        if block.mark_slots_read(1) {
-                            // we need to free the old block
-                            let _unused_block = unsafe { Box::from_raw(block_ptr) };
-                        }
-                        return None;
                     }
 
                     // get the data
@@ -338,28 +294,22 @@ impl<T> Queue<T> {
     /// pop from the queue, if it's empty return None
     pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         let mut head = self.head.0.load(Ordering::Acquire);
-        let mut push_index = self.tail.index.load(Ordering::Acquire);
-        let mut tail_block = self.tail.block.load(Ordering::Acquire);
+        let mut tail = self.tail.0.load(Ordering::Acquire);
 
         loop {
             head = head.map_addr(|a| a & !(1 << 63));
             let (block, id) = BlockPtr::unpack(head);
-            let push_id = push_index & BLOCK_MASK;
+            let (tail_block, tail_id) = BlockPtr::unpack(tail);
+            let same_block = std::ptr::eq(block, tail_block);
             // at least leave one element to the owner
-            if std::ptr::eq(block, tail_block) && id >= push_id {
+            if same_block && id >= tail_id {
                 return SmallVec::new();
             }
 
-            let new_id = if !std::ptr::eq(block, tail_block) {
-                0
+            let (new_head, end_id) = if same_block {
+                (BlockPtr::pack(block, tail_id), tail_id)
             } else {
-                push_id
-            };
-
-            let new_head = if new_id == 0 {
-                head.map_addr(|a| a | (1 << 63))
-            } else {
-                BlockPtr::pack(block, new_id)
+                (head.map_addr(|a| a | (1 << 63)), BLOCK_SIZE)
             };
 
             // only pop within a block
@@ -375,38 +325,19 @@ impl<T> Queue<T> {
                     let block = unsafe { &*block_ptr };
                     let block_start = block.start.load(Ordering::Relaxed);
                     let pop_index = block_start + id;
+                    let len = end_id - id;
 
-                    let end;
-                    if new_id == 0 {
-                        push_index = self.tail.index.load(Ordering::Acquire);
-                        if pop_index >= push_index {
-                            // recover the old head, and return None
-                            self.head.0.store(head, Ordering::Release);
-                            return SmallVec::new();
-                        }
-                        end = std::cmp::min(block_start + BLOCK_SIZE, push_index);
-                        let new_id = end & BLOCK_MASK;
-                        if new_id == 0 {
-                            let next = block.next.load(Ordering::Acquire);
-                            self.head.0.store(next, Ordering::Release);
-                        } else {
-                            let new_head = BlockPtr::pack(block, new_id);
-                            self.head.0.store(new_head, Ordering::Release);
-                        }
-                    } else {
-                        end = block_start + new_id;
-                        // we have to wait there is enough data, normally this would not happen
-                        // except for the ABA situation
-                        // if no any more data pushed, this will be a dead loop
-                        while end > self.tail.index.load(Ordering::Acquire) {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
+                    if !same_block {
+                        // the tail is in a later block, so this block is full
+                        // and its next block has already been published
+                        let next = block.next.load(Ordering::Acquire);
+                        self.head.0.store(next, Ordering::Release);
                     }
 
                     // get the data
-                    let value = block.copy_to_bulk(pop_index, end);
+                    let value = block.copy_to_bulk(pop_index, pop_index + len);
 
-                    if block.mark_slots_read(end - pop_index) {
+                    if block.mark_slots_read(len) {
                         // we need to free the old block
                         let _unused_block = unsafe { Box::from_raw(block_ptr) };
                     }
@@ -414,8 +345,7 @@ impl<T> Queue<T> {
                 }
                 Err(i) => {
                     head = i;
-                    push_index = self.tail.index.load(Ordering::Acquire);
-                    tail_block = self.tail.block.load(Ordering::Acquire);
+                    tail = self.tail.0.load(Ordering::Acquire);
                 }
             }
         }
@@ -438,7 +368,11 @@ impl<T> Queue<T> {
         // both the tail and head are just shadows of the real tail and head
         let block_start = block.start.load(Ordering::Relaxed);
         let pop_index = block_start + id;
-        let push_index = self.tail.index.load(Ordering::Acquire);
+
+        let tail = self.tail.0.load(Ordering::Acquire);
+        let (tail_block, tail_id) = BlockPtr::unpack(tail);
+        let tail_block = unsafe { &*tail_block };
+        let push_index = tail_block.start.load(Ordering::Relaxed) + tail_id;
         push_index.wrapping_sub(pop_index)
     }
 
@@ -448,10 +382,10 @@ impl<T> Queue<T> {
         let head = head.map_addr(|a| a & !(1 << 63));
         let (block, id) = BlockPtr::unpack(head);
 
-        let push_index = self.tail.index.load(Ordering::Acquire);
-        let tail_block = self.tail.block.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Acquire);
+        let (tail_block, tail_id) = BlockPtr::unpack(tail);
 
-        std::ptr::eq(block, tail_block) && id == (push_index & BLOCK_MASK)
+        std::ptr::eq(block, tail_block) && id >= tail_id
     }
 }
 
@@ -470,8 +404,9 @@ impl<T> Drop for Queue<T> {
         while self.pop().is_some() {}
         let head = self.head.0.load(Ordering::Acquire);
         let (block, _id) = BlockPtr::unpack(head);
-        let tail = self.tail.block.load(Ordering::Acquire);
-        assert_eq!(block, tail);
+        let tail = self.tail.0.load(Ordering::Acquire);
+        let (tail_block, _id) = BlockPtr::unpack(tail);
+        assert_eq!(block, tail_block);
 
         let _unused_block = unsafe { Box::from_raw(block) };
     }
