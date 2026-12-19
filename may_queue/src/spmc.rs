@@ -321,11 +321,7 @@ impl<T> Queue<T> {
             let end = std::cmp::min(block_start + BLOCK_SIZE, tail_index);
             let len = end - head_index;
             let crossing = end == block_start + BLOCK_SIZE;
-            let target = if crossing {
-                end | HEAD_SWITCH
-            } else {
-                end
-            };
+            let target = if crossing { end | HEAD_SWITCH } else { end };
             match self.head.index.compare_exchange_weak(
                 head_index,
                 target,
