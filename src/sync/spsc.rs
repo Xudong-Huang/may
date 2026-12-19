@@ -17,277 +17,35 @@
 //! bounds.
 use std::cell::Cell;
 use std::fmt;
-use std::io::ErrorKind;
 use std::marker::PhantomData;
-use std::num::NonZeroUsize;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 // Re-exported so the error types are reachable through this module's path,
 // matching `super::mpsc` (and `std::sync::mpsc`).
 pub use std::sync::mpsc::{RecvError, RecvTimeoutError, SendError, TryRecvError, TrySendError};
 use std::sync::Arc;
-use std::thread::Thread;
 use std::time::{Duration, Instant};
 
-use super::delay_drop::{self, DelayDrop};
-use super::{AtomicOption, WaitCo};
-use crate::coroutine_impl::{co_cancel_data, is_coroutine, CoroutineImpl, EventSource};
+use super::{AtomicOption, Blocker};
 use crate::likely::{likely, unlikely};
-use crate::scheduler::get_scheduler;
-use crate::timeout_list::TimeoutHandle;
-use crate::yield_now::{get_co_para, yield_with};
 
 use may_queue::spsc::Queue;
 
-/// EventSource for `recv_timeout`. It holds its own reference to the queue:
-/// once the coroutine is reachable by `send()` or the timer it may resume,
-/// finish and drop the channel on another worker while `subscribe` still runs.
-struct RecvTimeoutSource<T> {
-    queue: Arc<InnerQueue<T>>,
-    timeout: Duration,
-    // the wait source lives on the coroutine stack; `Drop` waits until
-    // `subscribe` has finished before tearing it down
-    can_drop: DelayDrop,
-    // the scheduler timer, removed if the wait ends before its deadline
-    timer: AtomicOption<TimeoutHandle<WaitCo>>,
-}
-
-impl<T> RecvTimeoutSource<T> {
-    fn new(queue: Arc<InnerQueue<T>>, timeout: Duration) -> Self {
-        RecvTimeoutSource {
-            queue,
-            timeout,
-            can_drop: DelayDrop::new(),
-            timer: AtomicOption::none(),
-        }
-    }
-
-    fn delay_drop(&self) -> delay_drop::DropGuard<'_> {
-        self.can_drop.delay_drop()
-    }
-
-    fn set_timer(&self, handle: Option<TimeoutHandle<WaitCo>>) -> Option<TimeoutHandle<WaitCo>> {
-        match handle {
-            Some(h) => self.timer.swap(h),
-            None => self.timer.take(),
-        }
-    }
-
-    // remove the timer if it has not fired yet
-    fn remove_timer(&self) {
-        if let Some(h) = self.set_timer(None) {
-            if h.is_link() {
-                get_scheduler().del_timer(h);
-            }
-        }
-    }
-}
-
-impl<T> Drop for RecvTimeoutSource<T> {
-    fn drop(&mut self) {
-        // A concurrent wake may have resumed the coroutine while `subscribe`
-        // was still running; wait for it before touching the source.
-        self.can_drop.wait();
-        // A cancellation may have taken the coroutine without removing the
-        // registration; drop whatever is left (a no-op on the normal path).
-        self.queue.timeout_wait.clear();
-        self.remove_timer();
-    }
-}
-
-impl<T> EventSource for RecvTimeoutSource<T> {
-    fn subscribe(&mut self, co: CoroutineImpl) {
-        let _g = self.delay_drop();
-
-        let cancel = co_cancel_data(&co);
-        // Shared between the scheduler timer and `send()` wakeup (see `timeout_wait`).
-        let wait_co = Arc::new(AtomicOption::some(co));
-        // Register for cancellation while nothing else can resume the
-        // coroutine: once `timeout_wait` is stored, its local data may be
-        // released. Do not touch `cancel` after that point.
-        cancel.set_co(wait_co.clone());
-        if cancel.is_canceled() {
-            cancel.cancel();
-            return;
-        }
-        self.queue.timeout_wait.store(wait_co.clone());
-
-        // Re-check after registering. The store above is a SeqCst RMW that
-        // pairs with `send`/`drop_chan`'s take: if the take happened first we
-        // observe the queued value / the disconnect here instead of sleeping
-        // until the timer fires.
-        if !self.queue.queue.is_empty() || self.queue.channels.load(Ordering::Acquire) == 0 {
-            if let Some(co) = wait_co.take() {
-                get_scheduler().schedule(co);
-            }
-            return;
-        }
-
-        // Arm the timer last: a short timeout can fire at once.
-        let handle = get_scheduler().add_timer(self.timeout, wait_co);
-        self.set_timer(Some(handle));
-    }
-}
-
-struct Park<'a, T> {
-    queue: &'a InnerQueue<T>,
-    can_drop: DelayDrop,
-}
-
-impl<'a, T> Park<'a, T> {
-    fn new(queue: &'a InnerQueue<T>) -> Park<'a, T> {
-        Park {
-            queue,
-            can_drop: DelayDrop::new(),
-        }
-    }
-
-    fn delay_drop(&self) -> delay_drop::DropGuard<'_> {
-        self.can_drop.delay_drop()
-    }
-}
-
-impl<T> Drop for Park<'_, T> {
-    fn drop(&mut self) {
-        // wait the kernel finish
-        self.can_drop.wait();
-        // A cancellation may have taken the coroutine without removing the
-        // registration; drop whatever is left (a no-op on the normal path).
-        self.queue.wait_co.clear();
-    }
-}
-
-impl<T> EventSource for Park<'_, T> {
-    // register the coroutine to the park
-    fn subscribe(&mut self, co: CoroutineImpl) {
-        let cancel = co_cancel_data(&co);
-        // the queue could dropped if unpark by other thread
-        let _g = self.delay_drop();
-
-        // The handle is shared with the cancel machinery, so exactly one of
-        // send/drop/cancel takes the coroutine out of it.
-        let wait_co = Arc::new(AtomicOption::some(co));
-        let slot = &self.queue.wait_co;
-        slot.store(Blocker::new_coroutine(wait_co.clone()));
-
-        // re-check both queued data and disconnection, only clear once after
-        // resume
-        if !self.queue.queue.is_empty() || self.queue.channels.load(Ordering::Acquire) == 0 {
-            if let Some(w) = slot.take() {
-                if let Some(co) = w.into_coroutine() {
-                    // Do not resume the coroutine inline here: it can return
-                    // from `recv`, drop this stack-resident `Park` and wait on
-                    // this very `DelayDrop` while `subscribe` is still using
-                    // it. That wait yields the coroutine, and a cancelled
-                    // coroutine cannot yield, so an inline resume deadlocks
-                    // the worker. Let the scheduler pick it up instead; the
-                    // wake semantics are the same as `send`'s unpark.
-                    get_scheduler().schedule(co);
-                }
-            }
-            return;
-        }
-
-        // Register cancellation last, once the waiter is visible. The
-        // delay-drop guard keeps the coroutine's local data (including its
-        // `Cancel`) alive until subscribe returns, so `cancel` stays valid
-        // even if a concurrent send resumes the coroutine right now.
-        cancel.set_co(wait_co);
-        if cancel.is_canceled() {
-            cancel.cancel();
-            // the coroutine was scheduled by cancel(); drop the stale waiter
-            let _ = slot.take();
-        }
-    }
-}
-
-// The tagged handles below rely on the low bit being free. Both the
-// coroutine slot (an `Arc` allocation) and `Box<Thread>` are pointer-aligned.
-const _: () = assert!(std::mem::align_of::<AtomicOption<CoroutineImpl>>() >= 2);
-const _: () = assert!(std::mem::align_of::<Thread>() >= 2);
-// The handle is stored verbatim in the slot, so `AtomicOption<Blocker>` must
-// use the inline `AtomicCell` path: the boxed fallback would store a pointer
-// instead of the handle.
-const _: () = assert!(AtomicOption::<Blocker>::DIRECT_ATOMIC);
-
-/// A registered waiter: either a coroutine or a native thread, stored as a
-/// tagged pointer so `AtomicOption<Blocker>` stays lock-free.
-///
-/// The coroutine case points to a shared [`WaitCo`]
-/// (the same handle is registered with the cancel machinery). `send`,
-/// `drop_chan` and `Cancel::cancel` all race to `take()` the coroutine out of
-/// that slot, so exactly one of them resumes it.
-struct Blocker {
-    handle: NonZeroUsize,
-}
-
-impl Blocker {
-    #[inline]
-    fn new_coroutine(wait_co: WaitCo) -> Self {
-        let handle = NonZeroUsize::new(Arc::into_raw(wait_co) as usize).unwrap();
-        Blocker { handle }
-    }
-
-    #[inline]
-    fn new_thread(thread: Thread) -> Self {
-        let mut handle = NonZeroUsize::new(Box::into_raw(Box::new(thread)) as usize).unwrap();
-        handle |= 1;
-        Blocker { handle }
-    }
-
-    #[inline]
-    fn into_coroutine(self) -> Option<CoroutineImpl> {
-        // safety: the handle was produced by `Arc::into_raw` above
-        let arc = unsafe { Arc::from_raw(self.handle.get() as *const AtomicOption<CoroutineImpl>) };
-        std::mem::forget(self);
-        arc.take()
-    }
-
-    #[inline]
-    fn into_thread(self) -> Thread {
-        let thread: Box<Thread> = unsafe { Box::from_raw((self.handle.get() & !1) as *mut _) };
-        std::mem::forget(self);
-        *thread
-    }
-
-    #[inline]
-    fn unpark(self) {
-        if (self.handle.get() & 1) == 0 {
-            if let Some(co) = self.into_coroutine() {
-                get_scheduler().schedule(co);
-            }
-        } else {
-            let thread = self.into_thread();
-            thread.unpark();
-        }
-    }
-}
-
-impl Drop for Blocker {
-    fn drop(&mut self) {
-        if (self.handle.get() & 1) == 0 {
-            // release the shared handle; the coroutine may already have been
-            // taken by send/drop/cancel
-            unsafe {
-                drop(Arc::from_raw(
-                    self.handle.get() as *const AtomicOption<CoroutineImpl>
-                ))
-            };
-        } else {
-            let _thread: Box<Thread> = unsafe { Box::from_raw((self.handle.get() & !1) as *mut _) };
-        }
-    }
-}
-
-/// /////////////////////////////////////////////////////////////////////////////
-/// InnerQueue
-/// /////////////////////////////////////////////////////////////////////////////
+/// Shared state between the single sender and the single receiver.
 struct InnerQueue<T> {
     queue: Queue<T>,
-    // thread/coroutine for wake up, must use differently address for each round
-    wait_co: AtomicOption<Blocker>,
-    /// Coroutine waiting on `recv_timeout` (timer + send share this Arc).
-    timeout_wait: AtomicOption<WaitCo>,
+    // The waiting receiver, if any.
+    //
+    // The receiver publishes its blocker and then re-checks the queue and
+    // `channels`; a sender publishes a value (or the disconnect) and then
+    // takes the blocker. That is a store-buffering handshake: the receiver
+    // can miss the wakeup while the sender misses the registration unless
+    // both sides fence between their write and their read. `send` and
+    // `drop_chan` fence after publishing, `recv` fences after storing the
+    // blocker. `AtomicOption::store` is only a release store (the backing
+    // `AtomicCell` has no SeqCst RMW), so the fences are required for the
+    // protocol to be correct, not an optimization.
+    wait_co: AtomicOption<Arc<Blocker>>,
     // The number of tx channels which are currently using this queue.
     channels: AtomicUsize,
     // if rx is dropped
@@ -299,7 +57,6 @@ impl<T> InnerQueue<T> {
         InnerQueue {
             queue: Queue::new(),
             wait_co: AtomicOption::none(),
-            timeout_wait: AtomicOption::none(),
             channels: AtomicUsize::new(1),
             port_dropped: AtomicBool::new(false),
         }
@@ -310,111 +67,54 @@ impl<T> InnerQueue<T> {
             return Err(t);
         }
         self.queue.push(t);
-        if let Some(co) = self.wait_co.take() {
-            co.unpark();
-        }
-        if let Some(wait_co) = self.timeout_wait.take() {
-            if let Some(co) = wait_co.take() {
-                get_scheduler().schedule(co);
-            }
-        }
+        // pair with the fence in `recv`: if this take misses the
+        // registration, the push must be visible to the receiver's re-check
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.wake_waiter();
         Ok(())
     }
 
-    pub fn recv(self: &Arc<Self>) -> Result<T, TryRecvError> {
+    /// Wake the receiver if it is parked.
+    fn wake_waiter(&self) {
+        if let Some(w) = self.wait_co.take() {
+            w.unpark();
+        }
+    }
+
+    /// Block until a value is available or the channel is disconnected.
+    ///
+    /// `dur` bounds the wait; `None` waits without a deadline.
+    pub fn recv(&self, dur: Option<Duration>) -> Result<T, TryRecvError> {
+        // Fast path: if data is already buffered, avoid creating a blocker.
         match self.try_recv() {
-            Err(TryRecvError::Empty) => {
-                if is_coroutine() {
-                    let park = Park::new(self);
-                    yield_with(&park);
-                } else {
-                    // Native-thread consumer. The naive
-                    // store-blocker / check-queue / park() sequence loses
-                    // wakeups: the producer's push -> take can interleave so
-                    // that it sees no waiter while our re-check misses the
-                    // pushed item (Dekker store/load race), leaving this
-                    // thread parked forever with data in the queue. Observed
-                    // deterministically via may_postgres::Client::prepare on
-                    // plain test threads.
-                    //
-                    // Hardened: (a) SeqCst fence between announcing the
-                    // waiter and re-checking the queue, pairing with the
-                    // producer's push -> take RMW; (b) re-register and
-                    // re-check in a loop, so spurious park returns and stale
-                    // park tokens are absorbed; (c) bounded park as a
-                    // last-resort backstop — a residual lost wakeup costs one
-                    // interval, not a hang.
-                    loop {
-                        let blocker = Blocker::new_thread(std::thread::current());
-                        self.wait_co.store(blocker);
-                        std::sync::atomic::fence(Ordering::SeqCst);
-                        match self.try_recv() {
-                            Err(TryRecvError::Empty) => {
-                                std::thread::park_timeout(std::time::Duration::from_millis(10));
-                            }
-                            data => {
-                                self.wait_co.clear();
-                                return data;
-                            }
-                        }
-                        match self.try_recv() {
-                            Err(TryRecvError::Empty) => continue,
-                            data => {
-                                self.wait_co.clear();
-                                return data;
-                            }
-                        }
-                    }
-                }
-            }
+            Err(TryRecvError::Empty) => {}
             data => return data,
         }
 
-        // after come back try recv again (coroutine path)
-        self.try_recv()
-    }
-
-    /// Receive a value with a timeout.
-    ///
-    /// Returns `Ok(T)` if data arrives before `timeout`.
-    /// Returns `Err(RecvTimeoutError::Timeout)` if the timeout expires.
-    /// Returns `Err(RecvTimeoutError::Disconnected)` if the channel is disconnected.
-    fn recv_timeout_co(self: &Arc<Self>, timeout: Duration) -> Result<T, RecvTimeoutError> {
-        // Quick check: if data is already available, return immediately.
+        let cur = Blocker::current();
+        // register the waiter
+        self.wait_co.store(cur.clone());
+        // pair with the fences in `send`/`drop_chan`: the store must be
+        // ordered before the re-check, or both sides can miss each other and
+        // the receiver parks forever
+        std::sync::atomic::fence(Ordering::SeqCst);
+        // re-check the queue
         match self.try_recv() {
-            Ok(t) => return Ok(t),
-            Err(TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
-            Err(TryRecvError::Empty) => {}
-        }
-
-        // Create an EventSource that:
-        // 1. Stores the coroutine in `timeout_wait` (for send()/drop_chan())
-        // 2. Registers a scheduler timer that fires after `timeout`
-        //
-        // The source removes the timer from the wheel on drop, so a wait that
-        // ends before its deadline does not leave an armed timer behind.
-        let source = RecvTimeoutSource::new(self.clone(), timeout);
-        yield_with(&source);
-        self.timeout_wait.clear();
-
-        // We are back: either data arrived (send() took wait_co and
-        // unparked us) or the timer fired (which set co_para=TimedOut).
-        //
-        // Data is always queued BEFORE the wakeup (in send()), so if
-        // data won, it's in the queue right now.
-        match self.try_recv() {
-            Ok(t) => Ok(t),
             Err(TryRecvError::Empty) => {
-                // Queue is empty. The timer fired. Check co_para to confirm.
-                if let Some(err) = get_co_para() {
-                    if err.kind() == ErrorKind::TimedOut {
-                        return Err(RecvTimeoutError::Timeout);
-                    }
+                if cur.park(dur).is_err() {
+                    // timed out: drop the registration so a later send does
+                    // not unpark a waiter that already left
+                    self.wait_co.clear();
                 }
-                Err(RecvTimeoutError::Disconnected)
             }
-            Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+            data => {
+                self.wait_co.clear();
+                return data;
+            }
         }
+
+        // after come back try recv again
+        self.try_recv()
     }
 
     #[inline]
@@ -434,14 +134,10 @@ impl<T> InnerQueue<T> {
 
     fn drop_chan(&self) {
         self.channels.store(0, Ordering::Release);
-        if let Some(co) = self.wait_co.take() {
-            co.unpark();
-        }
-        if let Some(wait_co) = self.timeout_wait.take() {
-            if let Some(co) = wait_co.take() {
-                get_scheduler().schedule(co);
-            }
-        }
+        // pair with the fence in `recv`: the disconnect must be visible to
+        // the receiver's re-check when this take misses the registration
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.wake_waiter();
     }
 
     pub fn drop_port(&self) {
@@ -583,7 +279,7 @@ impl<T> Receiver<T> {
     /// waiting.
     pub fn recv(&self) -> Result<T, RecvError> {
         loop {
-            match self.inner.recv() {
+            match self.inner.recv(None) {
                 Err(TryRecvError::Empty) => {}
                 data => return data.map_err(|_| RecvError),
             }
@@ -598,49 +294,33 @@ impl<T> Receiver<T> {
     /// and no value is buffered.
     ///
     /// In a coroutine the wait is driven by may's scheduler timer (and is
-    /// cancellable); on a native thread it uses `std::thread::park_timeout`.
+    /// cancellable); on a native thread the calling thread blocks on the
+    /// shared parker until woken or the deadline passes.
     pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
-        match self.inner.try_recv() {
+        // Optimistic try_recv avoids `Instant::now()` when data is buffered.
+        match self.try_recv() {
             Ok(t) => Ok(t),
-            Err(TryRecvError::Empty) => {
-                if is_coroutine() {
-                    self.inner.recv_timeout_co(timeout)
-                } else {
-                    self.recv_timeout_thread(timeout)
-                }
-            }
+            Err(TryRecvError::Empty) => self.recv_max_until(timeout),
             Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
         }
     }
 
-    fn recv_timeout_thread(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
+    fn recv_max_until(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
         let start = Instant::now();
         loop {
-            let blocker = Blocker::new_thread(std::thread::current());
-            self.inner.wait_co.store(blocker);
-            std::sync::atomic::fence(Ordering::SeqCst);
-            match self.inner.try_recv() {
-                Err(TryRecvError::Empty) => {}
-                data => {
-                    self.inner.wait_co.clear();
-                    return data.map_err(|_| RecvTimeoutError::Disconnected);
-                }
-            }
-
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
-                self.inner.wait_co.clear();
                 return match self.inner.try_recv() {
                     Ok(t) => Ok(t),
                     Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
                     Err(TryRecvError::Empty) => Err(RecvTimeoutError::Timeout),
                 };
             }
-
-            // As in recv(), bound each park to recover from a lost wakeup.
-            // An unpark token or spurious wakeup does not end the timeout.
-            std::thread::park_timeout(remaining.min(Duration::from_millis(10)));
-            self.inner.wait_co.clear();
+            match self.inner.recv(Some(remaining)) {
+                Ok(t) => return Ok(t),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
+            }
         }
     }
 
@@ -713,15 +393,25 @@ impl<T> fmt::Debug for Receiver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coroutine::JoinHandle;
+    use crate::sleep::sleep;
     use std::env;
     use std::thread;
-    use std::time::{Duration, Instant};
 
     pub fn stress_factor() -> usize {
         match env::var("RUST_TEST_STRESS") {
             Ok(val) => val.parse().unwrap(),
             Err(..) => 1,
         }
+    }
+
+    /// Poll until the handle finishes or two seconds pass.
+    fn wait_finished<T>(handle: &JoinHandle<T>) -> bool {
+        let start = Instant::now();
+        while !handle.is_finished() && start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        handle.is_finished()
     }
 
     /// Compile-time checks for the parts of the public surface that mirror
@@ -906,9 +596,6 @@ mod tests {
 
     #[test]
     fn recv_timeout_send_wins_while_waiting() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-
         let ready = Arc::new(AtomicBool::new(false));
         let ready2 = ready.clone();
         let (tx, rx) = channel::<i32>();
@@ -931,8 +618,6 @@ mod tests {
 
     #[test]
     fn recv_timeout_drop_sender_while_waiting() {
-        use crate::sleep::sleep;
-
         let result = go!(move || {
             let (tx, rx) = channel::<i32>();
             go!(move || {
@@ -948,8 +633,6 @@ mod tests {
 
     #[test]
     fn recv_timeout_canceled_while_waiting() {
-        use crate::sleep::sleep;
-
         let (_tx, rx) = channel::<i32>();
         let handle = go!(move || rx.recv_timeout(Duration::from_secs(5)));
         sleep(Duration::from_millis(50));
@@ -960,8 +643,6 @@ mod tests {
     /// A coroutine blocked in `recv()` must be woken by cancellation.
     #[test]
     fn recv_canceled_while_waiting() {
-        use crate::sleep::sleep;
-
         let (tx, rx) = channel::<i32>();
         let h = go!(move || {
             let _ = rx.recv();
@@ -970,12 +651,8 @@ mod tests {
         unsafe { h.coroutine().cancel() };
 
         // bounded wait: without cancellation support join() would block
-        let start = Instant::now();
-        while !h.is_finished() && start.elapsed() < Duration::from_secs(2) {
-            thread::sleep(Duration::from_millis(1));
-        }
         assert!(
-            h.is_finished(),
+            wait_finished(&h),
             "cancel did not wake a coroutine blocked in recv()"
         );
         drop(tx);
@@ -999,11 +676,7 @@ mod tests {
         unsafe { h.coroutine().cancel() };
         running.store(false, Ordering::Release);
 
-        let start = Instant::now();
-        while !h.is_finished() && start.elapsed() < Duration::from_secs(2) {
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert!(h.is_finished(), "cancel before parking hung");
+        assert!(wait_finished(&h), "cancel before parking hung");
         drop(tx);
         assert!(h.join().is_err());
     }
@@ -1024,19 +697,13 @@ mod tests {
             ready_rx.recv().unwrap();
             drop(tx);
 
-            let start = Instant::now();
-            while !h.is_finished() && start.elapsed() < Duration::from_secs(2) {
-                thread::sleep(Duration::from_millis(1));
-            }
-            assert!(h.is_finished(), "recv() did not observe the disconnect");
+            assert!(wait_finished(&h), "recv() did not observe the disconnect");
             assert!(h.join().unwrap().is_err());
         }
     }
 
     #[test]
     fn recv_timeout_late_send_after_timeout() {
-        use crate::sleep::sleep;
-
         go!(move || {
             let (tx, rx) = channel::<i32>();
             assert_eq!(
@@ -1078,8 +745,6 @@ mod tests {
 
     #[test]
     fn recv_timeout_stress_timeouts_and_sends() {
-        use crate::sleep::sleep;
-
         let iterations = 50 * stress_factor();
         go!(move || {
             let (tx, rx) = channel::<i32>();
@@ -1233,9 +898,6 @@ mod tests {
 
     #[test]
     fn recv_timeout_thread_send_wins_while_waiting() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-
         let ready = Arc::new(AtomicBool::new(false));
         let ready2 = ready.clone();
         let (tx, rx) = channel::<i32>();
@@ -1302,12 +964,6 @@ mod tests {
 
     #[test]
     fn drop_full() {
-        let (tx, _rx) = channel::<Box<isize>>();
-        tx.send(Box::new(1)).unwrap();
-    }
-
-    #[test]
-    fn drop_full_shared() {
         let (tx, _rx) = channel::<Box<isize>>();
         tx.send(Box::new(1)).unwrap();
     }
