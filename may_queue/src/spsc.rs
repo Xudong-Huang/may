@@ -8,6 +8,7 @@ use std::cell::UnsafeCell;
 use std::cmp;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
+#[cfg(feature = "inner_cache")]
 use std::ptr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
