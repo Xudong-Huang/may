@@ -9,7 +9,7 @@ pub mod mpsc_list_v1;
 pub mod spmc;
 pub mod spsc;
 
-#[cfg(test)]
+#[cfg(all(nightly, test))]
 mod test_queue {
     pub trait ScBlockPop<T> {
         fn block_pop(&self) -> T;
