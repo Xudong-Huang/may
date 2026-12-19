@@ -3,7 +3,7 @@
 * add stable `spmc` tests for block boundaries, bulk popping, value drops, and concurrent local/steal stress; tighten `spmc` docs and add debug assertions/backoff in `bulk_pop`
 * fix `spmc::Steal::steal_into` self-steal detection to compare the shared `Queue` allocation with `Arc::ptr_eq` instead of comparing the handle addresses
 * make `spmc::Queue::len` safe by reading the monotonic head/tail indices directly, and document that the result is approximate under concurrency
-* track the `spmc` head as a monotonic index with a separate block-pointer hint (updated under a rare block-switch flag), eliminating the head pointer ABA race without deferred reclamation, per-pop table lookups, or pointer tagging
+* track the `spmc` head as a monotonic index with a separate block-pointer hint (updated under a rare block-switch flag), eliminating the head pointer ABA race without deferred reclamation, per-pop table lookups, or pointer tagging; use the top bit of `usize` for the switch flag so 32-bit targets compile
 * mark `spmc::Queue::push` unsafe and document its single-producer requirement; `Local::push_back` remains the safe entry point
 * store the `spmc` tail as a monotonic index atomic plus a producer-only block pointer, removing the torn `tail.index`/`tail.block` snapshots and the 10ms post-CAS sleep loops in `pop`/`bulk_pop`
 * simplify the sync `Mutex`/`RwLock` waiter handling by sharing the FIFO wait queue and waiter-side cancel hand-off, and drop the redundant `OnceLock` around the mutex waiter queue (internal cleanup, no API change)

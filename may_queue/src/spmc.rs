@@ -20,12 +20,7 @@ pub const BLOCK_SHIFT: usize = 5;
 /// High bit of `Head::index` used while a consumer moves the head pointer to
 /// the next block. It prevents other consumers from reserving slots until the
 /// block pointer is updated.
-const HEAD_SWITCH: usize = 1 << 63;
-
-const _: () = assert!(
-    usize::BITS >= 64,
-    "spmc head index uses bit 63 as the block switch flag"
-);
+const HEAD_SWITCH: usize = 1 << (usize::BITS - 1);
 
 /// A slot in a block.
 struct Slot<T> {
@@ -116,7 +111,7 @@ impl<T> BlockNode<T> {
 /// pointing to the block containing `index`; it is updated under `HEAD_SWITCH`.
 #[derive(Debug)]
 struct Head<T> {
-    /// Global index of the next pop (bit 63 is `HEAD_SWITCH` while moving).
+    /// Global index of the next pop (top bit is `HEAD_SWITCH` while moving).
     index: AtomicUsize,
     /// Block containing the next pop index.
     block: AtomicPtr<BlockNode<T>>,
