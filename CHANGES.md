@@ -1,12 +1,11 @@
 ## Unreleased
 
 * add stable `spmc` tests for block boundaries, bulk popping, value drops, and concurrent local/steal stress; tighten `spmc` docs and add debug assertions/backoff in `bulk_pop`
-* add compile-time assertions for `spmc` block alignment/pointer packing and the 64-bit head-lock assumption
 * fix `spmc::Steal::steal_into` self-steal detection to compare the shared `Queue` allocation with `Arc::ptr_eq` instead of comparing the handle addresses
-* make `spmc::Queue::len` safe: epoch-pin both snapshot blocks while reading their start indices and document that the result is approximate under concurrency
-* defer `spmc` block deallocation through epoch-based reclamation (`crossbeam-epoch`) so a block address cannot be reused while a consumer still holds a stale head/tail snapshot, fixing the head pointer ABA race
+* make `spmc::Queue::len` safe by reading the monotonic head/tail indices directly, and document that the result is approximate under concurrency
+* track the `spmc` head as a monotonic index with a chunked block-pointer table, eliminating the head pointer ABA race without deferred reclamation, locks, or pointer tagging; table chunks are reclaimed once their blocks are read
 * mark `spmc::Queue::push` unsafe and document its single-producer requirement; `Local::push_back` remains the safe entry point
-* pack the `spmc` queue tail position into a single atomic block pointer plus slot index (mirroring `head`), removing the split `tail.index`/`tail.block` state and the 10ms post-CAS sleep loops in `pop`/`bulk_pop`
+* store the `spmc` tail as a monotonic index atomic plus a producer-only block pointer (with the producer publishing blocks into the table before advancing the tail), removing the torn `tail.index`/`tail.block` snapshots and the 10ms post-CAS sleep loops in `pop`/`bulk_pop`
 * simplify the sync `Mutex`/`RwLock` waiter handling by sharing the FIFO wait queue and waiter-side cancel hand-off, and drop the redundant `OnceLock` around the mutex waiter queue (internal cleanup, no API change)
 * simplify the `spsc` channel's waiter handling by reusing the shared `sync::Blocker` parker and a unified `recv` wait loop instead of the private tagged-pointer blocker and wait-source event types (internal cleanup, no API change)
 * share the waiter submit helpers across the unix, Linux `io_uring` and Windows I/O adapters and simplify the UDS/pipe adapters on top of them (internal cleanup, no API change)
