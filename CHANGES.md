@@ -1,5 +1,7 @@
 ## Unreleased
 
+* fix `mpsc` tail ABA and stale tail-block reads: track the tail with a monotonic index plus a block hint (switch bit at block boundaries), remove the `BlockNode::start` field and tail-block snapshot dereference, and use the top bit of `usize` for portability
+* mark `mpsc::Queue::pop`/`bulk_pop` unsafe and document their single-consumer requirement; update internal callers to uphold and document it
 * add stable `spmc` tests for block boundaries, bulk popping, value drops, and concurrent local/steal stress; tighten `spmc` docs and add debug assertions/backoff in `bulk_pop`
 * fix `spmc::Steal::steal_into` self-steal detection to compare the shared `Queue` allocation with `Arc::ptr_eq` instead of comparing the handle addresses
 * make `spmc::Queue::len` safe by reading the monotonic head/tail indices directly, and document that the result is approximate under concurrency

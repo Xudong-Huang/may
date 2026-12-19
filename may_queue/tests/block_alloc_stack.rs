@@ -39,7 +39,8 @@ fn on_small_stack(name: &str, f: impl FnOnce() + Send + 'static) {
 fn mpsc_blocks_allocate_off_stack() {
     on_small_stack("mpsc-small-stack", || {
         let q = may_queue::mpsc::Queue::new();
-        hammer(|q, v| q.push(v), |q| q.pop(), q);
+        // SAFETY: single consumer on this thread
+        hammer(|q, v| q.push(v), |q| unsafe { q.pop() }, q);
     });
 }
 

@@ -345,7 +345,8 @@ impl Cqueue {
 
         let deadline = timeout.map(|dur| Instant::now() + dur);
         loop {
-            match self.ev_queue.pop() {
+            // SAFETY: only one coroutine/thread may call `poll` on a cqueue.
+            match unsafe { self.ev_queue.pop() } {
                 Some(mut ev) => run_ev!(ev),
                 None => {
                     if self.cnt.load(Ordering::Acquire) == 0 {
@@ -353,7 +354,8 @@ impl Cqueue {
                         // decrementing `cnt` (release), so re-check the queue:
                         // that event may have been published after the pop
                         // above but before the acquire load.
-                        match self.ev_queue.pop() {
+                        // SAFETY: same single poller guarantee as above.
+                        match unsafe { self.ev_queue.pop() } {
                             Some(mut ev) => run_ev!(ev),
                             None => {
                                 self.to_wake.take();
@@ -381,7 +383,8 @@ impl Cqueue {
             // register the waiter
             self.to_wake.store(cur.clone());
             // re-check the queue
-            match self.ev_queue.pop() {
+            // SAFETY: same single poller guarantee as above.
+            match unsafe { self.ev_queue.pop() } {
                 None => {
                     cur.park(remaining).ok();
                 }
