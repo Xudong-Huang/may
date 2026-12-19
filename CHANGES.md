@@ -1,5 +1,6 @@
 ## Unreleased
 
+* remove the consumer-only `mpsc::Queue::peek` API and its private block helper
 * remove the unsafe `spsc::Queue::peek` and add a safe `spsc::Receiver::peek_with` closure API
 * add stable `spsc` tests for `Receiver::peek_with` and for dropping a non-empty queue across blocks
 * handle `usize` index wrap in `spsc::Queue::bulk_pop` without overflow or underflow, and add wrap tests for `pop` and `bulk_pop`

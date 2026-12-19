@@ -103,17 +103,6 @@ impl<T> BlockNode<T> {
         unsafe { data.value.get().read().assume_init() }
     }
 
-    /// peek the indexed value
-    /// not safe if pop out a value when hold the data ref
-    #[inline]
-    unsafe fn peek(&self, id: usize) -> &T {
-        let data = unsafe { self.data.get_unchecked(id) };
-        while data.ready.load(Ordering::Acquire) == 0 {
-            std::hint::spin_loop();
-        }
-        (*data.value.get()).assume_init_ref()
-    }
-
     #[inline]
     fn wait_next_block(&self) -> *mut BlockNode<T> {
         let mut next: *mut BlockNode<T> = self.next.load(Ordering::Acquire);
@@ -302,8 +291,8 @@ impl<T> Queue<T> {
     /// # Safety
     ///
     /// Only one thread may consume items from the queue at a time (this
-    /// includes `pop`, `bulk_pop` and `peek`). The head position is updated
-    /// with unsynchronized loads and stores.
+    /// includes `pop` and `bulk_pop`). The head position is updated with
+    /// unsynchronized loads and stores.
     pub unsafe fn pop(&self) -> Option<T> {
         let head_ptr = unsafe { self.head.block.unsync_load() };
         let head = unsafe { &*head_ptr };
@@ -385,8 +374,8 @@ impl<T> Queue<T> {
     /// # Safety
     ///
     /// Only one thread may consume items from the queue at a time (this
-    /// includes `pop`, `bulk_pop` and `peek`). The head position is updated
-    /// with unsynchronized loads and stores.
+    /// includes `pop` and `bulk_pop`). The head position is updated with
+    /// unsynchronized loads and stores.
     pub unsafe fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         let pop_index = unsafe { self.head.index.unsync_load() };
         let head_ptr = unsafe { self.head.block.unsync_load() };
@@ -417,23 +406,6 @@ impl<T> Queue<T> {
         }
 
         value
-    }
-
-    /// peek the head
-    ///
-    /// # Safety
-    ///
-    /// not safe if you pop out the head value when hold the data ref. Only one
-    /// thread may consume items from the queue at a time.
-    pub unsafe fn peek(&self) -> Option<&T> {
-        let pop_index = unsafe { self.head.index.unsync_load() };
-        let push_index = self.push_index();
-        if pop_index >= push_index {
-            return None;
-        }
-
-        let head = &*self.head.block.unsync_load();
-        Some(head.peek(pop_index & BLOCK_MASK))
     }
 
     /// free the previously consumed block and keep `block` alive until the next call,
