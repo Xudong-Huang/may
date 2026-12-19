@@ -119,13 +119,13 @@ pub(crate) fn subscribe_io(
     );
 
     // there is event, re-run the coroutine
-    if event_data.io_flag.load(Ordering::Acquire) != 0 {
+    let event_ready = event_data.io_flag.load(Ordering::Acquire) != 0;
+    if event_ready {
         event_data.fast_schedule(&wait);
-        return;
     }
 
     #[cfg(feature = "io_cancel")]
-    {
+    if !event_ready {
         // register the cancel wait
         cancel.set_io(wait);
         // re-check the cancel status
