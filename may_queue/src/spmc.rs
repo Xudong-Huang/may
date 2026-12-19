@@ -503,7 +503,7 @@ impl<T> Steal<T> {
     /// Steals block of tasks from self and place them into `dst`.
     #[inline]
     pub fn steal_into(&self, dst: &mut Local<T>) -> Option<T> {
-        if std::ptr::eq(&self.0, &dst.0) {
+        if Arc::ptr_eq(&self.0, &dst.0) {
             return None;
         }
         let mut v = self.0.bulk_pop();
@@ -567,6 +567,16 @@ mod test {
         }
         assert_eq!(q.pop(), None);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn same_queue_steal_is_noop() {
+        let (steal, mut local) = crate::spmc::local();
+        local.push_back(1);
+        assert!(steal.steal_into(&mut local).is_none());
+        assert_eq!(local.pop(), Some(1));
+        assert!(local.pop().is_none());
+        assert!(steal.is_empty());
     }
 
     #[bench]
