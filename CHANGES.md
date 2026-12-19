@@ -1,7 +1,7 @@
 ## Unreleased
 
-* replace the unsafe `spsc::Queue::peek` with a safe `peek_with` closure API, and add `spsc::Receiver::peek_with`
-* add stable `spsc` tests for `peek_with` and for dropping a non-empty queue across blocks
+* remove the unsafe `spsc::Queue::peek` and add a safe `spsc::Receiver::peek_with` closure API
+* add stable `spsc` tests for `Receiver::peek_with` and for dropping a non-empty queue across blocks
 * handle `usize` index wrap in `spsc::Queue::bulk_pop` without overflow or underflow, and add wrap tests for `pop` and `bulk_pop`
 * cache-pad the `spsc` head position so consumer head updates do not false-share with the producer-only `inner_cache` fields
 * remove the redundant release fence from `spsc` pushes; the release store on `tail.index` already publishes the slot write

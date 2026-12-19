@@ -231,27 +231,6 @@ impl<T> Queue<T> {
         self.tail.index.store(new_index, Ordering::Release);
     }
 
-    /// Call `f` with the head value without popping it.
-    ///
-    /// Returns `None` if the queue is empty.
-    ///
-    /// ```compile_fail
-    /// use may_queue::spsc::Queue;
-    ///
-    /// let mut q = Queue::<i32>::new();
-    /// q.peek_with(|_| {
-    ///     let _ = q.pop();
-    /// });
-    /// ```
-    pub fn peek_with<F, R>(&mut self, f: F) -> Option<R>
-    where
-        F: FnOnce(&T) -> R,
-    {
-        // SAFETY: `&mut self` prevents the closure from borrowing the queue
-        // and calling `pop`/`bulk_pop` reentrantly.
-        unsafe { self.peek_with_unchecked(f) }
-    }
-
     /// Call `f` with the head value.
     ///
     /// # Safety
@@ -543,17 +522,6 @@ mod tests {
             }
         }
         h.join().unwrap();
-    }
-
-    #[test]
-    fn spsc_peek_with() {
-        let mut q = Queue::new();
-        assert_eq!(q.peek_with(|v| *v), None);
-        q.push(1);
-        assert_eq!(q.peek_with(|v| *v), Some(1));
-        let v = q.pop();
-        assert_eq!(v, Some(1));
-        assert_eq!(q.peek_with(|v| *v), None);
     }
 
     #[test]
