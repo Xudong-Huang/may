@@ -27,6 +27,10 @@ struct Slot<T> {
 /// a block node contains a bunch of items stored in a array
 /// this could make the malloc/free not that frequent, also
 /// the array could speed up list operations
+///
+/// The alignment must be at least `BLOCK_SIZE` because `BlockPtr` packs the
+/// slot index into the low `BLOCK_SHIFT` bits of the block pointer. The
+/// compile-time assertions below enforce this relation.
 #[repr(align(32))]
 struct BlockNode<T> {
     data: [Slot<T>; BLOCK_SIZE],
@@ -34,6 +38,15 @@ struct BlockNode<T> {
     next: AtomicPtr<BlockNode<T>>,
     start: AtomicUsize, // start index of the block
 }
+
+const _: () = assert!(
+    std::mem::align_of::<BlockNode<()>>() >= BLOCK_SIZE,
+    "BlockNode alignment must cover the packed block index bits"
+);
+const _: () = assert!(
+    usize::BITS >= 64,
+    "spmc head packing uses bit 63 as the block-crossing lock"
+);
 
 /// we don't implement the block node Drop trait
 /// the queue is responsible to drop all the items
@@ -106,7 +119,9 @@ impl<T> BlockNode<T> {
 /// A packed position in the queue: block pointer plus slot index.
 ///
 /// The block pointer is guaranteed to be aligned to `BLOCK_SIZE`, so the low
-/// `BLOCK_SHIFT` bits are free to store the index within the block.
+/// `BLOCK_SHIFT` bits are free to store the index within the block. Bit 63 is
+/// reserved as a lock bit in `head`, which assumes 64-bit user-space pointers
+/// with bit 63 clear.
 #[derive(Debug)]
 struct BlockPtr<T>(AtomicPtr<BlockNode<T>>);
 

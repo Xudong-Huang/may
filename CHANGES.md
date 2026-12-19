@@ -1,5 +1,6 @@
 ## Unreleased
 
+* add compile-time assertions for `spmc` block alignment/pointer packing and the 64-bit head-lock assumption
 * fix `spmc::Steal::steal_into` self-steal detection to compare the shared `Queue` allocation with `Arc::ptr_eq` instead of comparing the handle addresses
 * make `spmc::Queue::len` safe: epoch-pin both snapshot blocks while reading their start indices and document that the result is approximate under concurrency
 * defer `spmc` block deallocation through epoch-based reclamation (`crossbeam-epoch`) so a block address cannot be reused while a consumer still holds a stale head/tail snapshot, fixing the head pointer ABA race
