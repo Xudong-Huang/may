@@ -1,6 +1,6 @@
 ## Unreleased
 
-* optimize the `mpsc` block-boundary handoff by separating the tail index and block hint onto different cache lines and publishing the last slot after releasing the switch
+* optimize the `mpsc` block-boundary handoff by separating the tail index and block hint onto different cache lines, publishing the last slot after releasing the switch, and preallocating the next-next block from the slot-0 producer (with a boundary fallback) so the last-slot producer normally performs no allocation
 * fix `mpsc` tail ABA and stale tail-block reads: track the tail with a monotonic index plus a block hint (switch bit at block boundaries), remove the `BlockNode::start` field and tail-block snapshot dereference, and use the top bit of `usize` for portability
 * mark `mpsc::Queue::pop`/`bulk_pop` unsafe and document their single-consumer requirement; update internal callers to uphold and document it
 * add stable `spmc` tests for block boundaries, bulk popping, value drops, and concurrent local/steal stress; tighten `spmc` docs and add debug assertions/backoff in `bulk_pop`

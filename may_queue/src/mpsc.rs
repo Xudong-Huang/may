@@ -209,6 +209,26 @@ impl<T> Queue<T> {
         }
     }
 
+    /// Install the block after `next_block` if it is not there yet.
+    fn ensure_next_next(next_block: *mut BlockNode<T>) {
+        let next = unsafe { &*next_block };
+        if next.next.load(Ordering::Acquire).is_null() {
+            let new_block = BlockNode::new_box();
+            if next
+                .next
+                .compare_exchange(
+                    ptr::null_mut(),
+                    new_block,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                drop(unsafe { Box::from_raw(new_block) });
+            }
+        }
+    }
+
     /// push a value to the back of queue
     pub fn push(&self, v: T) {
         let backoff = Backoff::new();
@@ -246,16 +266,19 @@ impl<T> Queue<T> {
                 Ok(_) => {
                     let block = unsafe { &*block_ptr };
                     if id == BLOCK_MASK {
-                        // Move the tail first so other producers can proceed,
-                        // and publish this last slot after releasing the switch.
-                        let new_block = BlockNode::new_box();
-                        let next_block = block.wait_next_block();
-                        // install the next-next block
-                        unsafe { &*next_block }
-                            .next
-                            .store(new_block, Ordering::Release);
+                        let next_block = block.next.load(Ordering::Acquire);
+                        debug_assert!(!next_block.is_null());
+                        // Fallback for a delayed slot-0 producer. Normally the
+                        // next-next block was already installed at slot 0.
+                        Self::ensure_next_next(next_block);
                         self.tail.block.store(next_block, Ordering::Relaxed);
                         self.tail.index.store(new_index, Ordering::Release);
+                    } else if id == 0 {
+                        let next_block = block.next.load(Ordering::Acquire);
+                        debug_assert!(!next_block.is_null());
+                        // Preallocate the next-next block outside the boundary
+                        // handoff, so the last-slot producer does no allocation.
+                        Self::ensure_next_next(next_block);
                     }
                     // set the data
                     block.set(id, v);
@@ -461,8 +484,12 @@ impl<T> Drop for Queue<T> {
 
         let next_block = unsafe { &*head }.next.load(Ordering::Acquire);
         assert!(!next_block.is_null());
+        let next_next = unsafe { &*next_block }.next.load(Ordering::Acquire);
         let _unused_block = unsafe { Box::from_raw(head) };
         let _unused_block = unsafe { Box::from_raw(next_block) };
+        if !next_next.is_null() {
+            let _unused_block = unsafe { Box::from_raw(next_next) };
+        }
         self.swap_and_free_old_block(ptr::null_mut());
     }
 }
