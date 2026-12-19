@@ -1,5 +1,6 @@
 ## Unreleased
 
+* cache-pad the `spsc` head position so consumer head updates do not false-share with the producer-only `inner_cache` fields
 * remove the redundant release fence from `spsc` pushes; the release store on `tail.index` already publishes the slot write
 * fix the unused `std::ptr` import warning when `may_queue` is built without the `inner_cache` feature
 * document the full safety contract of `spsc::Queue::peek`, note that `spsc::Queue::len`/`is_empty` are approximate under concurrency, and warn about the inline `SmallVec` stack cost of `spsc::bulk_pop`

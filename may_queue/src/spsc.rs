@@ -143,7 +143,9 @@ pub struct Queue<T> {
 
     // ----------------------------------------
     // use for pop
-    head: Position<T>,
+    // padded so consumer head updates do not share a cache line with the
+    // producer-only inner_cache fields below
+    head: CachePadded<Position<T>>,
 
     // only used to track node, updated by producer
     #[cfg(feature = "inner_cache")]
@@ -165,7 +167,7 @@ impl<T> Queue<T> {
     pub fn new() -> Self {
         let init_block = BlockNode::<T>::new();
         Queue {
-            head: Position::new(init_block),
+            head: Position::new(init_block).into(),
             tail: Position::new(init_block).into(),
             #[cfg(feature = "inner_cache")]
             first: AtomicPtr::new(init_block),
