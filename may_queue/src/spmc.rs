@@ -20,7 +20,24 @@ pub const BLOCK_SHIFT: usize = 5;
 /// High bit of `Head::index` used while a consumer moves the head pointer to
 /// the next block. It prevents other consumers from reserving slots until the
 /// block pointer is updated.
+///
+/// The index itself is kept in `0..HEAD_SWITCH` and wraps to 0 via
+/// `INDEX_MASK`. Since `BLOCK_SIZE` divides `HEAD_SWITCH`, the wrap lands on a
+/// block boundary and reuses the same last-slot handoff. This gives ~2^63
+/// pushes on 64-bit and ~2^31 on 32-bit before the numeric index repeats; a
+/// thread stalled across a full cycle could still revisit a cached block
+/// pointer, the same theoretical ABA window crossbeam accepts on its `usize`
+/// fallback.
 const HEAD_SWITCH: usize = 1 << (usize::BITS - 1);
+
+/// Mask that keeps an index in `0..HEAD_SWITCH`.
+const INDEX_MASK: usize = HEAD_SWITCH - 1;
+
+/// Number of ring positions from `from` to `to`, wrapping at `HEAD_SWITCH`.
+#[inline]
+fn wrap_distance(from: usize, to: usize) -> usize {
+    to.wrapping_sub(from) & INDEX_MASK
+}
 
 /// A slot in a block.
 struct Slot<T> {
@@ -99,16 +116,16 @@ impl<T> BlockNode<T> {
     }
 
     #[inline]
-    fn copy_to_bulk(&self, start: usize, end: usize) -> SmallVec<[T; BLOCK_SIZE]> {
-        let len = end - start;
+    fn copy_to_bulk(&self, start: usize, len: usize) -> SmallVec<[T; BLOCK_SIZE]> {
         let start = start & BLOCK_MASK;
         (start..start + len).map(|id| self.get(id)).collect()
     }
 }
 
-/// Consumer position. `index` is monotonic and is the only field used in the
-/// reservation CAS, so pointer reuse cannot cause ABA. `block` is a hint
-/// pointing to the block containing `index`; it is updated under `HEAD_SWITCH`.
+/// Consumer position. `index` is a ring counter in `0..HEAD_SWITCH` and is the
+/// only field used in the reservation CAS, so pointer reuse cannot cause ABA
+/// within a cycle. `block` is a hint pointing to the block containing `index`;
+/// it is updated under `HEAD_SWITCH`.
 #[derive(Debug)]
 struct Head<T> {
     /// Global index of the next pop (top bit is `HEAD_SWITCH` while moving).
@@ -185,7 +202,7 @@ impl<T> Queue<T> {
         // store the data
         block.set(id, v);
 
-        let new_index = push_index.wrapping_add(1);
+        let new_index = (push_index + 1) & INDEX_MASK;
         if new_index & BLOCK_MASK == 0 {
             // alloc new block node if the tail is full
             let new_block = BlockNode::new();
@@ -210,12 +227,12 @@ impl<T> Queue<T> {
                 tail_index = self.tail.index.load(Ordering::Acquire);
                 continue;
             }
-            if head_index >= tail_index {
+            if head_index == tail_index {
                 return None;
             }
             let block_ptr = self.head.block.load(Ordering::Acquire);
             let id = head_index & BLOCK_MASK;
-            let new_index = head_index + 1;
+            let new_index = (head_index + 1) & INDEX_MASK;
             let target = if id == BLOCK_MASK {
                 new_index | HEAD_SWITCH
             } else {
@@ -261,12 +278,12 @@ impl<T> Queue<T> {
                 head_index = self.head.index.load(Ordering::Acquire);
                 continue;
             }
-            if head_index >= tail_index {
+            if head_index == tail_index {
                 return None;
             }
             let block_ptr = self.head.block.load(Ordering::Acquire);
             let id = head_index & BLOCK_MASK;
-            let new_index = head_index + 1;
+            let new_index = (head_index + 1) & INDEX_MASK;
             let target = if id == BLOCK_MASK {
                 new_index | HEAD_SWITCH
             } else {
@@ -312,15 +329,16 @@ impl<T> Queue<T> {
                 tail_index = self.tail.index.load(Ordering::Acquire);
                 continue;
             }
-            if head_index >= tail_index {
+            if head_index == tail_index {
                 return SmallVec::new();
             }
 
             let block_ptr = self.head.block.load(Ordering::Acquire);
-            let block_start = head_index & !BLOCK_MASK;
-            let end = std::cmp::min(block_start + BLOCK_SIZE, tail_index);
-            let len = end - head_index;
-            let crossing = end == block_start + BLOCK_SIZE;
+            let start = head_index & BLOCK_MASK;
+            let available = wrap_distance(head_index, tail_index);
+            let len = std::cmp::min(available, BLOCK_SIZE - start);
+            let end = (head_index + len) & INDEX_MASK;
+            let crossing = end & BLOCK_MASK == 0;
             let target = if crossing { end | HEAD_SWITCH } else { end };
             match self.head.index.compare_exchange_weak(
                 head_index,
@@ -335,7 +353,7 @@ impl<T> Queue<T> {
                         self.head.block.store(next, Ordering::Relaxed);
                         self.head.index.store(end, Ordering::Release);
                     }
-                    let value = block.copy_to_bulk(head_index, end);
+                    let value = block.copy_to_bulk(head_index, len);
                     if block.mark_slots_read(len) {
                         let _unused_block = unsafe { Box::from_raw(block_ptr) };
                     }
@@ -357,16 +375,16 @@ impl<T> Queue<T> {
     /// (e.g. include elements popped between the two loads), but it never
     /// underflows.
     pub fn len(&self) -> usize {
-        let head_index = self.head.index.load(Ordering::Acquire) & !HEAD_SWITCH;
+        let head_index = self.head.index.load(Ordering::Acquire) & INDEX_MASK;
         let tail_index = self.tail.index.load(Ordering::Acquire);
-        tail_index.saturating_sub(head_index)
+        wrap_distance(head_index, tail_index)
     }
 
     /// if the queue is empty
     pub fn is_empty(&self) -> bool {
-        let head_index = self.head.index.load(Ordering::Acquire) & !HEAD_SWITCH;
+        let head_index = self.head.index.load(Ordering::Acquire) & INDEX_MASK;
         let tail_index = self.tail.index.load(Ordering::Acquire);
-        head_index >= tail_index
+        head_index == tail_index
     }
 }
 
@@ -383,7 +401,7 @@ impl<T> Drop for Queue<T> {
         // INLINE on the dropping stack - for a large T that alone can
         // overflow a small coroutine stack. pop() moves one T at a time.
         while self.pop().is_some() {}
-        let head_index = self.head.index.load(Ordering::Acquire) & !HEAD_SWITCH;
+        let head_index = self.head.index.load(Ordering::Acquire) & INDEX_MASK;
         let tail_index = self.tail.index.load(Ordering::Acquire);
         assert_eq!(head_index, tail_index);
 
@@ -611,6 +629,41 @@ mod tests {
         assert_eq!(got, (0..100).collect::<Vec<_>>());
         assert!(q.is_empty());
         assert_eq!(q.len(), 0);
+    }
+
+    #[test]
+    fn index_wrap() {
+        let q = Queue::<usize>::new();
+        let wrap_start = HEAD_SWITCH - BLOCK_SIZE;
+        q.head.index.store(wrap_start, Ordering::Relaxed);
+        q.tail.index.store(wrap_start, Ordering::Relaxed);
+
+        let total = BLOCK_SIZE * 2 + 5;
+        for i in 0..total {
+            // SAFETY: single-threaded test
+            unsafe { q.push(i) };
+        }
+        assert_eq!(q.len(), total);
+
+        let mut got = Vec::new();
+        let mut round = 0usize;
+        while got.len() < total {
+            let v = match round % 3 {
+                0 => vec![q.pop().unwrap()],
+                1 => {
+                    let v = q.bulk_pop();
+                    assert!(!v.is_empty());
+                    v.to_vec()
+                }
+                _ => vec![q.local_pop().unwrap()],
+            };
+            got.extend(v);
+            round += 1;
+        }
+        assert_eq!(got, (0..total).collect::<Vec<_>>());
+        assert!(q.is_empty());
+        assert_eq!(q.len(), 0);
+        assert_eq!(q.pop(), None);
     }
 
     #[test]

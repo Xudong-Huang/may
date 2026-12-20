@@ -20,7 +20,24 @@ const BLOCK_SHIFT: usize = 6;
 
 /// Top bit of the tail index, used while a producer moves the tail block
 /// pointer to the next block.
+///
+/// The index itself is kept in `0..TAIL_SWITCH` and wraps to 0 via
+/// `INDEX_MASK`. Since `BLOCK_SIZE` divides `TAIL_SWITCH`, the wrap lands on a
+/// block boundary and reuses the same last-slot handoff. This gives ~2^63
+/// pushes on 64-bit and ~2^31 on 32-bit before the numeric index repeats; a
+/// producer stalled across a full cycle could still revisit a cached block
+/// pointer, the same theoretical ABA window crossbeam accepts on its `usize`
+/// fallback.
 const TAIL_SWITCH: usize = 1 << (usize::BITS - 1);
+
+/// Mask that keeps an index in `0..TAIL_SWITCH`.
+const INDEX_MASK: usize = TAIL_SWITCH - 1;
+
+/// Number of ring positions from `from` to `to`, wrapping at `TAIL_SWITCH`.
+#[inline]
+fn wrap_distance(from: usize, to: usize) -> usize {
+    to.wrapping_sub(from) & INDEX_MASK
+}
 
 /// A slot in a block.
 struct Slot<T> {
@@ -130,42 +147,36 @@ impl<T> BlockNode<T> {
     }
 
     #[inline]
-    fn copy_to_bulk(&self, start: usize, end: usize) -> SmallVec<[T; BLOCK_SIZE]> {
-        let len = end - start;
+    fn copy_to_bulk(&self, start: usize, len: usize) -> SmallVec<[T; BLOCK_SIZE]> {
         let start = start & BLOCK_MASK;
         SmallVec::from_iter((start..start + len).map(|i| self.get(i)))
     }
 }
 
-/// return the bulk end with in the block
-#[inline]
-fn bulk_end(start: usize, end: usize) -> usize {
-    let block_end = (start + BLOCK_SIZE) & !BLOCK_MASK;
-    cmp::min(end, block_end)
-}
-
-/// A position in a queue.
+/// Consumer position. Only the single consumer updates it; the atomics exist
+/// for interior mutability behind `&self` and for concurrent `len` reads.
+/// Unlike `spmc::Head`, it is not `CachePadded` and has no switch bit.
 #[derive(Debug)]
-struct Position<T> {
-    /// Global index of the position.
+struct Head<T> {
+    /// Global index of the next pop.
     index: AtomicUsize,
 
-    /// Block containing the position.
+    /// Block containing the next pop index.
     block: AtomicPtr<BlockNode<T>>,
 }
 
-impl<T> Position<T> {
+impl<T> Head<T> {
     fn new(block: *mut BlockNode<T>) -> Self {
-        Position {
+        Head {
             index: AtomicUsize::new(0),
             block: AtomicPtr::new(block),
         }
     }
 }
 
-/// Multi-producer tail position. `index` is the monotonic next-push index
-/// (top bit is `TAIL_SWITCH` while moving blocks) and is the only field used
-/// in the CAS; `block` is a hint for the current block.
+/// Multi-producer tail position. `index` is the next-push index in the
+/// `0..TAIL_SWITCH` ring (top bit is `TAIL_SWITCH` while moving blocks) and is
+/// the only field used in the CAS; `block` is a hint for the current block.
 #[derive(Debug)]
 struct Tail<T> {
     index: CachePadded<AtomicUsize>,
@@ -181,7 +192,7 @@ pub struct Queue<T> {
 
     // ----------------------------------------
     // use for pop
-    head: Position<T>,
+    head: Head<T>,
     // used to delay the drop of the old block
     old_block: AtomicPtr<BlockNode<T>>,
 
@@ -204,7 +215,7 @@ impl<T> Queue<T> {
             .next
             .store(next_block, Ordering::Relaxed);
         Queue {
-            head: Position::new(init_block),
+            head: Head::new(init_block),
             tail: Tail {
                 index: AtomicUsize::new(0).into(),
                 block: AtomicPtr::new(init_block).into(),
@@ -255,7 +266,11 @@ impl<T> Queue<T> {
                 cached_block_start = block_start;
             }
             let id = tail_index & BLOCK_MASK;
-            let new_index = tail_index + 1;
+            // Wrap within `0..TAIL_SWITCH`. Because BLOCK_SIZE divides
+            // TAIL_SWITCH, the wrap from `TAIL_SWITCH - 1` to 0 happens at the
+            // last slot of a block (`id == BLOCK_MASK`) and uses the normal
+            // switch handoff with `new_index` already masked to 0.
+            let new_index = (tail_index + 1) & INDEX_MASK;
             let target = if id == BLOCK_MASK {
                 new_index | TAIL_SWITCH
             } else {
@@ -299,7 +314,7 @@ impl<T> Queue<T> {
 
     #[inline]
     fn push_index(&self) -> usize {
-        self.tail.index.load(Ordering::Acquire) & !TAIL_SWITCH
+        self.tail.index.load(Ordering::Acquire) & INDEX_MASK
     }
 
     /// pop from the queue, if it's empty return None
@@ -319,7 +334,7 @@ impl<T> Queue<T> {
         let data = match head.try_get(id) {
             Some(v) => v,
             None => {
-                if pop_index >= self.push_index() {
+                if pop_index == self.push_index() {
                     return None;
                 } else {
                     head.get(id)
@@ -327,7 +342,9 @@ impl<T> Queue<T> {
             }
         };
 
-        self.head.index.store(pop_index + 1, Ordering::Relaxed);
+        self.head
+            .index
+            .store((pop_index + 1) & INDEX_MASK, Ordering::Relaxed);
 
         if id == BLOCK_MASK {
             // we need to delay the drop of the block to let the push's `wait_next_block` return
@@ -355,11 +372,10 @@ impl<T> Queue<T> {
     ) -> SmallVec<[T; BLOCK_SIZE]> {
         let head = unsafe { &*head_ptr };
         // only pop within a block
-        let block_end = (index + BLOCK_SIZE) & !BLOCK_MASK;
-        let len = block_end - index;
+        let start = index & BLOCK_MASK;
+        let len = BLOCK_SIZE - start;
 
         let mut value = SmallVec::new();
-        let start = index & BLOCK_MASK;
         for i in start..start + len {
             match head.try_get(i) {
                 Some(v) => value.push(v),
@@ -371,7 +387,7 @@ impl<T> Queue<T> {
             return value;
         }
 
-        let new_index = index + value.len();
+        let new_index = (index + value.len()) & INDEX_MASK;
         self.head.index.store(new_index, Ordering::Relaxed);
 
         // free the old block node
@@ -401,14 +417,17 @@ impl<T> Queue<T> {
         }
 
         let push_index = self.push_index();
-        if pop_index >= push_index {
+        let available = wrap_distance(pop_index, push_index);
+        if available == 0 {
             return SmallVec::new();
         }
 
         // only pop within a block
-        let end = bulk_end(pop_index, push_index);
+        let start = pop_index & BLOCK_MASK;
+        let len = cmp::min(available, BLOCK_SIZE - start);
+        let end = (pop_index + len) & INDEX_MASK;
         let head = unsafe { &*head_ptr };
-        let value = head.copy_to_bulk(pop_index, end);
+        let value = head.copy_to_bulk(pop_index, len);
 
         let new_index = end;
         self.head.index.store(new_index, Ordering::Relaxed);
@@ -439,10 +458,7 @@ impl<T> Queue<T> {
     pub fn len(&self) -> usize {
         let pop_index = self.head.index.load(Ordering::Acquire);
         let push_index = self.push_index();
-        if pop_index >= push_index {
-            return 0;
-        }
-        push_index - pop_index
+        wrap_distance(pop_index, push_index)
     }
 
     /// if the queue is empty
@@ -460,7 +476,7 @@ impl<T> Queue<T> {
     unsafe fn peek_unchecked(&self) -> Option<&T> {
         let pop_index = unsafe { self.head.index.unsync_load() };
         let push_index = self.push_index();
-        if pop_index >= push_index {
+        if pop_index == push_index {
             return None;
         }
 
@@ -595,7 +611,7 @@ impl<T> Drop for Queue<T> {
         //  pop all the element to make sure the queue is empty
         while unsafe { self.pop() }.is_some() {}
         let head_index = self.head.index.load(Ordering::Acquire);
-        let tail_index = self.tail.index.load(Ordering::Acquire) & !TAIL_SWITCH;
+        let tail_index = self.tail.index.load(Ordering::Acquire) & INDEX_MASK;
         assert_eq!(head_index, tail_index);
 
         let head = self.head.block.load(Ordering::Acquire);
@@ -692,6 +708,36 @@ mod tests {
             (BLOCK_SIZE..total).collect::<Vec<_>>()
         );
         assert!(rx.bulk_pop().is_empty());
+    }
+
+    #[test]
+    fn index_wrap() {
+        let q = Queue::<usize>::new();
+        let wrap_start = TAIL_SWITCH - BLOCK_SIZE;
+        q.head.index.store(wrap_start, Ordering::Relaxed);
+        q.tail.index.store(wrap_start, Ordering::Relaxed);
+
+        let total = BLOCK_SIZE * 2 + 5;
+        for i in 0..total {
+            q.push(i);
+        }
+        assert_eq!(q.len(), total);
+        // SAFETY: single consumer in this test
+        assert_eq!(unsafe { q.pop() }, Some(0));
+        assert_eq!(q.len(), total - 1);
+
+        let mut got = vec![0];
+        while got.len() < total {
+            // SAFETY: single consumer in this test
+            let v = unsafe { q.bulk_pop() };
+            assert!(!v.is_empty());
+            got.extend(v);
+        }
+        assert_eq!(got, (0..total).collect::<Vec<_>>());
+        assert!(q.is_empty());
+        assert_eq!(q.len(), 0);
+        // SAFETY: single consumer in this test
+        assert_eq!(unsafe { q.pop() }, None);
     }
 }
 

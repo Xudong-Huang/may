@@ -1,5 +1,7 @@
 ## Unreleased
 
+* wrap `mpsc`/`spmc` queue indices within the `0..TAIL_SWITCH`/`0..HEAD_SWITCH` ring instead of colliding with the switch bit, use ring-distance checks for empty/len/bulk pops, and add wrap tests
+* rename the internal `mpsc` head position type from `Position` to `Head`
 * remove the unused `mpsc_list` module
 * add `Sender`/`Receiver` split halves and `channel` to `spmc`: the non-cloneable `Sender` pushes through `&mut self`, while the cloneable `Receiver` supports concurrent `pop`/`bulk_pop`
 * add `Sender`/`Receiver` split halves and `channel` to `mpsc`: `Sender` is cloneable, `Send`, and `Sync` for `T: Send`, while `Receiver` is `!Sync` and exposes safe `pop`/`bulk_pop`/`peek`
