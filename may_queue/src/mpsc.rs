@@ -12,7 +12,7 @@ use std::ptr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-// size for block_node
+/// Number of slots in each block.
 pub const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
 // block mask
 const BLOCK_MASK: usize = BLOCK_SIZE - 1;

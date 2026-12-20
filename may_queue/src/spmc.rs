@@ -12,11 +12,11 @@ use std::ptr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-// size for block_node
+/// Number of slots in each block.
 pub const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
-// block mask
+/// Mask for the slot offset within a block.
 pub const BLOCK_MASK: usize = BLOCK_SIZE - 1;
-// block shift
+/// Log2 of [`BLOCK_SIZE`].
 pub const BLOCK_SHIFT: usize = 5;
 
 /// High bit of `Head::index` used while a consumer moves the head pointer to

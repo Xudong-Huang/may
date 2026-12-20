@@ -36,6 +36,7 @@ Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 - Make `spmc::Queue::len` safe by reading the monotonic head/tail indices directly, and document that the result is approximate under concurrency
 - Mark `spmc::Queue::push` unsafe and document its single-producer requirement; `Local::push_back` remains the safe entry point
 - Remove the unused `spmc::Local::is_stealable` method, which duplicated `Local::has_tasks`, and rename `spmc::Steal::is_empty` to `has_tasks` for consistency
+- Enable `#![deny(missing_docs)]` and document the crate, modules, block-size constants, and `mpsc_list_v1::Entry`
 
 ### Removed
 

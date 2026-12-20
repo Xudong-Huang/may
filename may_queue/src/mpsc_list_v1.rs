@@ -91,6 +91,10 @@ impl<T> Drop for ValueGuard<'_, T> {
     }
 }
 
+/// An owning handle to an entry in the queue.
+///
+/// Dropping the handle releases its reference to the entry; [`Entry::remove`]
+/// claims the value and unlinks the entry unless it is the newest node.
 pub struct Entry<T>(ptr::NonNull<Node<T>>);
 
 // the handle is a reference-counted token: the value is reached by consuming
@@ -107,13 +111,17 @@ impl<T> Entry<T> {
         unsafe { self.0.as_ref() }.is_linked()
     }
 
-    // remove the entry from it's list and return the contained value
-    //
-    // The value is claimed with an atomic swap and the node is only marked as
-    // removed (its link bit is cleared); it stays linked until the consumer
-    // reaches it, which retires it. The list reference is released by the
-    // consumer, so a concurrent `pop` can't free the node while this side is
-    // still touching it, and any number of handles may remove concurrently.
+    /// Remove the entry from the queue and return its value.
+    ///
+    /// Returns `None` if the value was already popped or claimed by another
+    /// [`Entry::remove`], or if this entry is the newest node, which is left
+    /// in the list for the consumer.
+    ///
+    /// The value is claimed with an atomic swap and the node is only marked as
+    /// removed (its link bit is cleared); it stays linked until the consumer
+    /// reaches it, which retires it. The list reference is released by the
+    /// consumer, so a concurrent `pop` can't free the node while this side is
+    /// still touching it, and any number of handles may remove concurrently.
     pub fn remove(self) -> Option<T> {
         let node = unsafe { self.0.as_ref() };
 
