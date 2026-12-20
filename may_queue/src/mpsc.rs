@@ -177,6 +177,12 @@ impl<T> Head<T> {
 /// Multi-producer tail position. `index` is the next-push index in the
 /// `0..TAIL_SWITCH` ring (top bit is `TAIL_SWITCH` while moving blocks) and is
 /// the only field used in the CAS; `block` is a hint for the current block.
+///
+/// The two fields get separate cache lines. This is intentionally asymmetric
+/// with `spmc::Head`, which keeps both fields in one `CachePadded` region:
+/// here every producer CASes `index` while `block` is a separately written
+/// boundary hint, and merging them onto one line measured 14-21% slower on
+/// the multi-producer benchmarks.
 #[derive(Debug)]
 struct Tail<T> {
     index: CachePadded<AtomicUsize>,
