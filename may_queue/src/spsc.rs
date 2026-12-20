@@ -238,11 +238,15 @@ impl<T> Queue<T> {
 
     /// Peek the head value.
     ///
+    /// Returns `None` if the queue is empty. The producer may continue pushing
+    /// to the tail while the returned reference is held.
+    ///
     /// # Safety
     ///
     /// Caller must ensure single-consumer access and that no pop/bulk_pop runs
     /// while the returned reference is held.
-    unsafe fn peek_unchecked(&self) -> Option<&T> {
+    #[inline]
+    pub unsafe fn peek(&self) -> Option<&T> {
         let index = unsafe { self.head.index.unsync_load() };
         let push_index = self.tail.index.load(Ordering::Acquire);
         if index == push_index {
@@ -440,7 +444,7 @@ impl<T> Receiver<T> {
         // unique consumer access, so no pop/bulk_pop can run while the borrow
         // is alive. The producer only writes tail slots and cannot reclaim the
         // head block while the head index is unchanged.
-        unsafe { self.queue.peek_unchecked() }
+        unsafe { self.queue.peek() }
     }
 
     /// Call `f` with a reference to the head value without popping it.
@@ -461,7 +465,7 @@ impl<T> Receiver<T> {
         // holds the reference, so pop/bulk_pop cannot run. The producer only
         // writes tail slots and cannot reclaim the head block while the head
         // index is unchanged.
-        unsafe { self.queue.peek_unchecked().map(f) }
+        unsafe { self.queue.peek().map(f) }
     }
 
     /// pop a value from the queue
@@ -647,6 +651,19 @@ mod tests {
         }));
         assert!(panicked.is_err());
         assert_eq!(rx.pop(), Some(8));
+    }
+
+    #[test]
+    fn queue_peek() {
+        let q = Queue::<usize>::new();
+        // SAFETY: single consumer on this thread
+        assert_eq!(unsafe { q.peek() }, None);
+        q.push(1);
+        // SAFETY: single consumer, no pop while the reference is held
+        assert_eq!(unsafe { q.peek() }, Some(&1));
+        assert_eq!(q.pop(), Some(1));
+        // SAFETY: single consumer on this thread
+        assert_eq!(unsafe { q.peek() }, None);
     }
 
     #[test]

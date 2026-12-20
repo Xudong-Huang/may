@@ -15,6 +15,7 @@ Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 - Add `Sender`/`Receiver` split halves and `channel` to `spmc`: the non-cloneable `!Sync` `Sender` pushes through `&self` (interior mutability), while the cloneable `Receiver` supports concurrent `pop`/`bulk_pop`
 - Add `Sender`/`Receiver` split halves and `channel` to `mpsc`: `Sender` is cloneable, `Send`, and `Sync` for `T: Send`, while `Receiver` is `!Sync` and exposes safe `&self` `pop`/`bulk_pop`/`peek_with` and `&mut self` `peek`
 - Add `Receiver::peek_with(&self, f)` to `spsc` and `mpsc` for inspecting the head value without a mutable receiver; a `Cell<bool>` peeking flag makes `pop`/`bulk_pop` panic if called from inside `f`, and reentrant `peek_with` panics
+- Expose `mpsc::Queue::peek` and `spsc::Queue::peek` as `unsafe` methods for raw queue consumers; the caller must ensure single-consumer access and that no `pop`/`bulk_pop` runs while the returned reference is held
 - Implement unconditional `Debug` (opaque, `Sender { .. }`/`Receiver { .. }`/`Local { .. }`/`Steal { .. }`), `UnwindSafe`, and `RefUnwindSafe` for the split `Sender`/`Receiver` handles of `spsc`, `mpsc`, and `spmc` and for `spmc::Local`/`Steal`, matching `std::sync::mpsc`; also implement `RefUnwindSafe` for `spsc::Queue` and `spmc::Queue`
 - Add stable `spsc` tests for `Receiver::peek` and for dropping a non-empty queue across blocks
 - Add stable `spmc` tests for block boundaries, bulk popping, value drops, and concurrent local/steal stress; tighten `spmc` docs and add debug assertions/backoff in `bulk_pop`
@@ -23,7 +24,7 @@ Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 
 - Change handle operations to take `&self` instead of `&mut self` (`Sender::push`, `Receiver::pop`/`bulk_pop`, `Local::push_back`/`pop`); `Steal::steal_into` now takes `dst: &Local<T>`, `Receiver::peek` now takes `&mut self` so the returned reference cannot alias `pop`, and `spmc::Sender`/`Local` are `!Sync` to keep a single producer
 - Rename the internal `mpsc` head position type from `Position` to `Head`
-- Remove the unsafe `spsc::Queue::peek` and add a safe `spsc::Receiver::peek` method
+- Add a safe `spsc::Receiver::peek` method alongside the unsafe `spsc::Queue::peek`
 - Cache-pad the `spsc` head position so consumer head updates do not false-share with the producer-only `inner_cache` fields
 - Remove the redundant release fence from `spsc` pushes; the release store on `tail.index` already publishes the slot write
 - Note that `spsc::Queue::len`/`is_empty` are approximate under concurrency, and warn about the inline `SmallVec` stack cost of `spsc::bulk_pop`
@@ -38,7 +39,7 @@ Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 ### Removed
 
 - Remove the unused `mpsc_list` module
-- Remove the consumer-only `mpsc::Queue::peek` API and its private block helper
+- Remove the safe consumer-only `mpsc::Queue::peek` API and its private block helper; `mpsc::Queue::peek` is now `unsafe`
 
 ### Fixed
 
