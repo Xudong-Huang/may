@@ -45,6 +45,15 @@ fn mpsc_blocks_allocate_off_stack() {
 }
 
 #[test]
+fn spmc_blocks_allocate_off_stack() {
+    on_small_stack("spmc-small-stack", || {
+        let q = may_queue::spmc::Queue::new();
+        // SAFETY: single-threaded test
+        hammer(|q, v| unsafe { q.push(v) }, |q| q.pop(), q);
+    });
+}
+
+#[test]
 fn spsc_blocks_allocate_off_stack() {
     on_small_stack("spsc-small-stack", || {
         let q = may_queue::spsc::Queue::new();

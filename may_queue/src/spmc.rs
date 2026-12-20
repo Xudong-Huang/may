@@ -227,65 +227,37 @@ impl<T> Queue<T> {
 
     /// pop from the queue, if it's empty return None
     pub fn pop(&self) -> Option<T> {
-        let backoff = Backoff::new();
-        let mut head_index = self.head.index.load(Ordering::Acquire);
-        let mut tail_index = self.tail.index.load(Ordering::Acquire);
-        loop {
-            if head_index & HEAD_SWITCH != 0 {
-                backoff.snooze();
-                head_index = self.head.index.load(Ordering::Acquire);
-                tail_index = self.tail.index.load(Ordering::Acquire);
-                continue;
-            }
-            if head_index == tail_index {
-                return None;
-            }
-            let block_ptr = self.head.block.load(Ordering::Acquire);
-            let id = head_index & BLOCK_MASK;
-            let new_index = (head_index + 1) & INDEX_MASK;
-            let target = if id == BLOCK_MASK {
-                new_index | HEAD_SWITCH
-            } else {
-                new_index
-            };
-            match self.head.index.compare_exchange_weak(
-                head_index,
-                target,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    let block = unsafe { &*block_ptr };
-                    if id == BLOCK_MASK {
-                        let next = block.next.load(Ordering::Acquire);
-                        self.head.block.store(next, Ordering::Relaxed);
-                        self.head.index.store(new_index, Ordering::Release);
-                    }
-                    let v = block.get(id);
-                    if block.mark_slots_read(1) {
-                        let _unused_block = unsafe { Box::from_raw(block_ptr) };
-                    }
-                    return Some(v);
-                }
-                Err(i) => {
-                    head_index = i;
-                    backoff.spin();
-                    tail_index = self.tail.index.load(Ordering::Acquire);
-                }
-            }
-        }
+        self.pop_with_tail(None)
     }
 
     /// pop from the queue, if it's empty return None
     fn local_pop(&self) -> Option<T> {
         // local pop only runs on the producer thread, so the tail is not changed
         let tail_index = unsafe { self.tail.index.unsync_load() };
+        self.pop_with_tail(Some(tail_index))
+    }
+
+    /// Shared implementation of `pop` and `local_pop`.
+    ///
+    /// `local_tail` is `Some(tail_index)` only for the single-producer local
+    /// path, whose unsynchronized tail snapshot never changes. `None` is the
+    /// concurrent path: the tail is loaded after the head and refreshed after
+    /// contention or a block handoff.
+    fn pop_with_tail(&self, local_tail: Option<usize>) -> Option<T> {
         let backoff = Backoff::new();
         let mut head_index = self.head.index.load(Ordering::Acquire);
+        let mut tail_index = match local_tail {
+            Some(tail_index) => tail_index,
+            None => self.tail.index.load(Ordering::Acquire),
+        };
+        let reload_tail = local_tail.is_none();
         loop {
             if head_index & HEAD_SWITCH != 0 {
                 backoff.snooze();
                 head_index = self.head.index.load(Ordering::Acquire);
+                if reload_tail {
+                    tail_index = self.tail.index.load(Ordering::Acquire);
+                }
                 continue;
             }
             if head_index == tail_index {
@@ -321,6 +293,9 @@ impl<T> Queue<T> {
                 Err(i) => {
                     head_index = i;
                     backoff.spin();
+                    if reload_tail {
+                        tail_index = self.tail.index.load(Ordering::Acquire);
+                    }
                 }
             }
         }
@@ -328,6 +303,10 @@ impl<T> Queue<T> {
 
     /// Pop a batch of elements from the queue, or return an empty vec if the
     /// queue is empty. The batch never crosses a block boundary.
+    ///
+    /// The returned `SmallVec` stores up to `BLOCK_SIZE` values inline, so
+    /// calling this with a large `T` on a small stack can use
+    /// `size_of::<T>() * BLOCK_SIZE` bytes of stack.
     pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         let backoff = Backoff::new();
         let mut head_index = self.head.index.load(Ordering::Acquire);
@@ -390,7 +369,7 @@ impl<T> Queue<T> {
         wrap_distance(head_index, tail_index)
     }
 
-    /// if the queue is empty
+    /// Check whether the queue is empty, approximately under concurrency.
     pub fn is_empty(&self) -> bool {
         let head_index = self.head.index.load(Ordering::Acquire) & INDEX_MASK;
         let tail_index = self.tail.index.load(Ordering::Acquire);
@@ -440,6 +419,10 @@ pub struct Sender<T> {
 
 /// The consuming half of a split [`Queue`]. It is cloneable and may be used
 /// from many threads concurrently.
+///
+/// Unlike the single-consumer `spsc`/`mpsc` receivers, it has no `peek` /
+/// `peek_with` methods: a shared head cannot be pinned safely without a
+/// reservation protocol against other consumers.
 pub struct Receiver<T> {
     queue: Arc<Queue<T>>,
 }
@@ -483,6 +466,8 @@ impl<T> Sender<T> {
     }
 
     /// The number of elements in the queue, approximate under concurrency.
+    ///
+    /// May overestimate the length but never underflows; see [`Queue::len`].
     pub fn len(&self) -> usize {
         self.queue.len()
     }
@@ -509,6 +494,8 @@ impl<T> Receiver<T> {
     }
 
     /// The number of elements in the queue, approximate under concurrency.
+    ///
+    /// May overestimate the length but never underflows; see [`Queue::len`].
     pub fn len(&self) -> usize {
         self.queue.len()
     }
@@ -555,6 +542,9 @@ pub fn local<T: 'static>() -> (Steal<T>, Local<T>) {
 /// `push_back`/`pop` take `&self` and use interior mutability (like [`Cell`]),
 /// so the handle is `!Sync` and cannot be shared between threads.
 ///
+/// Dropping a `Local` asserts that the queue is empty and panics if entries
+/// remain, unless the thread is already unwinding.
+///
 /// ```compile_fail,E0277
 /// fn assert_sync<T: Sync>() {}
 /// assert_sync::<may_queue::spmc::Local<i32>>();
@@ -562,6 +552,8 @@ pub fn local<T: 'static>() -> (Steal<T>, Local<T>) {
 pub struct Local<T: 'static>(Arc<Queue<T>>, PhantomData<Cell<()>>);
 
 /// Consumer handle. May be used from many threads.
+///
+/// Like [`Receiver`], it has no peek methods because consumers share the head.
 pub struct Steal<T: 'static>(Arc<Queue<T>>);
 
 impl<T> fmt::Debug for Local<T> {
@@ -585,6 +577,8 @@ impl<T> RefUnwindSafe for Steal<T> {}
 
 impl<T> Local<T> {
     /// Returns true if there are any entries in the queue.
+    ///
+    /// Approximate under concurrency; see [`Queue::is_empty`].
     #[inline]
     pub fn has_tasks(&self) -> bool {
         !self.0.is_empty()
@@ -608,6 +602,8 @@ impl<T> Local<T> {
 
 impl<T> Steal<T> {
     /// Returns true if there are any entries in the queue.
+    ///
+    /// Approximate under concurrency; see [`Queue::is_empty`].
     #[inline]
     pub fn has_tasks(&self) -> bool {
         !self.0.is_empty()
@@ -615,9 +611,15 @@ impl<T> Steal<T> {
 
     /// Steals a batch of tasks from `self` and places all but one into `dst`.
     ///
-    /// Returns the last task of the stolen batch (the most recently pushed
-    /// one), or `None` if the queue is empty. The remaining tasks are pushed
-    /// into `dst` in FIFO order.
+    /// Steals up to one block's worth of the oldest tasks and returns the
+    /// newest task within that stolen batch, or `None` if the queue is empty.
+    /// The remaining tasks are pushed into `dst` in FIFO order.
+    ///
+    /// If `self` and `dst` refer to the same queue, this is a no-op returning
+    /// `None`.
+    ///
+    /// Because the batch is held inline in a `SmallVec`, this can use
+    /// `size_of::<T>() * BLOCK_SIZE` bytes of stack.
     #[inline]
     pub fn steal_into(&self, dst: &Local<T>) -> Option<T> {
         if Arc::ptr_eq(&self.0, &dst.0) {
@@ -804,6 +806,58 @@ mod tests {
     }
 
     #[test]
+    fn queue_sanity() {
+        let q = Queue::<usize>::new();
+        assert!(q.is_empty());
+        for i in 0..100 {
+            // SAFETY: single-threaded test
+            unsafe { q.push(i) };
+        }
+        assert_eq!(q.len(), 100);
+        println!("{q:?}");
+
+        for i in 0..100 {
+            assert_eq!(q.pop(), Some(i));
+        }
+        assert_eq!(q.pop(), None);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn same_queue_steal_is_noop() {
+        let (steal, local) = local();
+        local.push_back(1);
+        assert!(steal.steal_into(&local).is_none());
+        assert_eq!(local.pop(), Some(1));
+        assert!(local.pop().is_none());
+        assert!(!steal.has_tasks());
+    }
+
+    #[test]
+    fn steal_into_order() {
+        let (steal, src) = local::<usize>();
+        let (_dst_steal, dst) = local::<usize>();
+        let total = BLOCK_SIZE * 2 + 5;
+        for i in 0..total {
+            src.push_back(i);
+        }
+
+        assert_eq!(steal.steal_into(&dst), Some(BLOCK_SIZE - 1));
+        let mut stolen = Vec::new();
+        while let Some(v) = dst.pop() {
+            stolen.push(v);
+        }
+        assert_eq!(stolen, (0..BLOCK_SIZE - 1).collect::<Vec<_>>());
+
+        let mut remaining = Vec::new();
+        while let Some(v) = src.pop() {
+            remaining.push(v);
+        }
+        assert_eq!(remaining, (BLOCK_SIZE..total).collect::<Vec<_>>());
+        assert!(!steal.has_tasks());
+    }
+
+    #[test]
     fn split_bulk_pop() {
         let (tx, rx) = channel::<usize>();
         for i in 0..100 {
@@ -926,34 +980,6 @@ mod test {
                 }
             }
         }
-    }
-
-    #[test]
-    fn queue_sanity() {
-        let q = Queue::<usize>::new();
-        assert!(q.is_empty());
-        for i in 0..100 {
-            // SAFETY: single-threaded test
-            unsafe { q.push(i) };
-        }
-        assert_eq!(q.len(), 100);
-        println!("{q:?}");
-
-        for i in 0..100 {
-            assert_eq!(q.pop(), Some(i));
-        }
-        assert_eq!(q.pop(), None);
-        assert!(q.is_empty());
-    }
-
-    #[test]
-    fn same_queue_steal_is_noop() {
-        let (steal, local) = crate::spmc::local();
-        local.push_back(1);
-        assert!(steal.steal_into(&local).is_none());
-        assert_eq!(local.pop(), Some(1));
-        assert!(local.pop().is_none());
-        assert!(!steal.has_tasks());
     }
 
     #[bench]
