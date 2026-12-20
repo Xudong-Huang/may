@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to `may_queue` will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Add `Sender`/`Receiver` split halves and `channel` to `spmc`: the non-cloneable `Sender` pushes through `&mut self`, while the cloneable `Receiver` supports concurrent `pop`/`bulk_pop`
+- Add `Sender`/`Receiver` split halves and `channel` to `mpsc`: `Sender` is cloneable, `Send`, and `Sync` for `T: Send`, while `Receiver` is `!Sync` and exposes safe `pop`/`bulk_pop`/`peek`
+- Add stable `spsc` tests for `Receiver::peek` and for dropping a non-empty queue across blocks
+- Add stable `spmc` tests for block boundaries, bulk popping, value drops, and concurrent local/steal stress; tighten `spmc` docs and add debug assertions/backoff in `bulk_pop`
+
+### Changed
+
+- Rename the internal `mpsc` head position type from `Position` to `Head`
+- Remove the unsafe `spsc::Queue::peek` and add a safe `spsc::Receiver::peek` method
+- Cache-pad the `spsc` head position so consumer head updates do not false-share with the producer-only `inner_cache` fields
+- Remove the redundant release fence from `spsc` pushes; the release store on `tail.index` already publishes the slot write
+- Note that `spsc::Queue::len`/`is_empty` are approximate under concurrency, and warn about the inline `SmallVec` stack cost of `spsc::bulk_pop`
+- Make `may_queue::spsc::Queue` `!Sync` so safe code cannot run multiple producers or consumers, and implement `Send` for the split `Sender`/`Receiver` halves for any `T: Send`
+- Optimize the `mpsc` block-boundary handoff by separating the tail index and block hint onto different cache lines, publishing the last slot after releasing the switch, and preallocating the next-next block from the slot-0 producer (with a boundary fallback) so the last-slot producer normally performs no allocation
+- Mark `mpsc::Queue::pop`/`bulk_pop` unsafe and document their single-consumer requirement; update internal callers to uphold and document it
+- Make `spmc::Queue::len` safe by reading the monotonic head/tail indices directly, and document that the result is approximate under concurrency
+- Mark `spmc::Queue::push` unsafe and document its single-producer requirement; `Local::push_back` remains the safe entry point
+
+### Removed
+
+- Remove the unused `mpsc_list` module
+- Remove the consumer-only `mpsc::Queue::peek` API and its private block helper
+
+### Fixed
+
+- Wrap `mpsc`/`spmc` queue indices within the `0..TAIL_SWITCH`/`0..HEAD_SWITCH` ring instead of colliding with the switch bit, use ring-distance checks for empty/len/bulk pops, and add wrap tests
+- Handle `usize` index wrap in `spsc::Queue::bulk_pop` without overflow or underflow, and add wrap tests for `pop` and `bulk_pop`
+- Fix the unused `std::ptr` import warning when `may_queue` is built without the `inner_cache` feature
+- Fix `mpsc` tail ABA and stale tail-block reads: track the tail with a monotonic index plus a block hint (switch bit at block boundaries), remove the `BlockNode::start` field and tail-block snapshot dereference, and use the top bit of `usize` for portability
+- Fix `spmc::Steal::steal_into` self-steal detection to compare the shared `Queue` allocation with `Arc::ptr_eq` instead of comparing the handle addresses
+- Track the `spmc` head as a monotonic index with a separate block-pointer hint (updated under a rare block-switch flag), eliminating the head pointer ABA race without deferred reclamation, per-pop table lookups, or pointer tagging; use the top bit of `usize` for the switch flag so 32-bit targets compile
+- Store the `spmc` tail as a monotonic index atomic plus a producer-only block pointer, removing the torn `tail.index`/`tail.block` snapshots and the 10ms post-CAS sleep loops in `pop`/`bulk_pop`
