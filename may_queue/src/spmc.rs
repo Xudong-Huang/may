@@ -4,8 +4,10 @@ use smallvec::SmallVec;
 use crate::atomic::{AtomicPtr, AtomicUsize};
 
 use std::cell::UnsafeCell;
+use std::fmt;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::ptr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -166,6 +168,9 @@ pub struct Queue<T> {
 
 unsafe impl<T: Send> Send for Queue<T> {}
 unsafe impl<T: Send> Sync for Queue<T> {}
+
+// The atomic fields contain `UnsafeCell`; `T` is never exposed via `&self`.
+impl<T> RefUnwindSafe for Queue<T> {}
 
 impl<T> Queue<T> {
     /// create an spmc queue
@@ -438,6 +443,27 @@ impl<T> Clone for Receiver<T> {
     }
 }
 
+// Matches `std::sync::mpsc`: `Debug` is unconditional and does not print the
+// queue contents, so `T` does not need to be `Debug`.
+impl<T> fmt::Debug for Sender<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Sender {{ .. }}")
+    }
+}
+
+impl<T> fmt::Debug for Receiver<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Receiver {{ .. }}")
+    }
+}
+
+// Both halves only hold a shared reference to the queue; values are moved in
+// and out, so they are unwind-safe regardless of `T`.
+impl<T> UnwindSafe for Sender<T> {}
+impl<T> RefUnwindSafe for Sender<T> {}
+impl<T> UnwindSafe for Receiver<T> {}
+impl<T> RefUnwindSafe for Receiver<T> {}
+
 impl<T> Sender<T> {
     /// Push a value to the queue.
     pub fn push(&mut self, v: T) {
@@ -699,6 +725,8 @@ mod tests {
         fn is_send<S: Send>() {}
         fn is_sync<S: Sync>() {}
         fn is_clone<S: Clone>() {}
+        fn is_debug<S: std::fmt::Debug>() {}
+        fn is_unwind<S: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
         is_send::<Sender<usize>>();
         is_sync::<Sender<usize>>();
         is_clone::<Receiver<usize>>();
@@ -710,6 +738,17 @@ mod tests {
         is_clone::<Receiver<std::cell::Cell<u8>>>();
         is_send::<Receiver<std::cell::Cell<u8>>>();
         is_sync::<Receiver<std::cell::Cell<u8>>>();
+        // `Debug` and unwind safety are unconditional, like `std::sync::mpsc`
+        is_debug::<Sender<*mut ()>>();
+        is_debug::<Receiver<*mut ()>>();
+        is_unwind::<Sender<*mut ()>>();
+        is_unwind::<Receiver<*mut ()>>();
+        is_unwind::<Sender<&'static mut ()>>();
+        is_unwind::<Receiver<&'static mut ()>>();
+
+        let (tx, rx) = channel::<*mut ()>();
+        assert_eq!(format!("{tx:?}"), "Sender { .. }");
+        assert_eq!(format!("{rx:?}"), "Receiver { .. }");
     }
 
     #[test]

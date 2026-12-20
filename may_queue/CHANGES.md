@@ -14,6 +14,7 @@ Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 
 - Add `Sender`/`Receiver` split halves and `channel` to `spmc`: the non-cloneable `Sender` pushes through `&mut self`, while the cloneable `Receiver` supports concurrent `pop`/`bulk_pop`
 - Add `Sender`/`Receiver` split halves and `channel` to `mpsc`: `Sender` is cloneable, `Send`, and `Sync` for `T: Send`, while `Receiver` is `!Sync` and exposes safe `pop`/`bulk_pop`/`peek`
+- Implement unconditional `Debug` (opaque, `Sender { .. }`/`Receiver { .. }`), `UnwindSafe`, and `RefUnwindSafe` for the split `Sender`/`Receiver` handles of `spsc`, `mpsc`, and `spmc`, matching `std::sync::mpsc`; also implement `RefUnwindSafe` for `spsc::Queue` and `spmc::Queue`
 - Add stable `spsc` tests for `Receiver::peek` and for dropping a non-empty queue across blocks
 - Add stable `spmc` tests for block boundaries, bulk popping, value drops, and concurrent local/steal stress; tighten `spmc` docs and add debug assertions/backoff in `bulk_pop`
 

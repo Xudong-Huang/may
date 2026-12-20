@@ -6,8 +6,10 @@ use crate::atomic::{AtomicPtr, AtomicUsize};
 use std::cell::Cell;
 use std::cell::UnsafeCell;
 use std::cmp;
+use std::fmt;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 #[cfg(feature = "inner_cache")]
 use std::ptr;
 use std::sync::atomic::Ordering;
@@ -165,6 +167,9 @@ pub struct Queue<T> {
     // unsynchronized loads/stores, so a `Queue` must never be shared.
     _not_sync: PhantomData<Cell<()>>,
 }
+
+// The atomic fields contain `UnsafeCell`; `T` is never exposed via `&self`.
+impl<T> RefUnwindSafe for Queue<T> {}
 
 impl<T> Queue<T> {
     /// create a spsc queue
@@ -365,6 +370,26 @@ unsafe impl<T: Send> Send for Sender<T> {}
 // thread can consume at a time.
 unsafe impl<T: Send> Send for Receiver<T> {}
 
+// Matches `std::sync::mpsc`: `Debug` does not require `T: Debug`.
+impl<T> fmt::Debug for Sender<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Sender {{ .. }}")
+    }
+}
+
+impl<T> fmt::Debug for Receiver<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Receiver {{ .. }}")
+    }
+}
+
+// Both halves only hold a shared reference to the queue; values are moved in
+// and out, so they are unwind-safe regardless of `T`.
+impl<T> UnwindSafe for Sender<T> {}
+impl<T> RefUnwindSafe for Sender<T> {}
+impl<T> UnwindSafe for Receiver<T> {}
+impl<T> RefUnwindSafe for Receiver<T> {}
+
 impl<T> Sender<T> {
     /// push a value to the queue
     pub fn push(&mut self, v: T) {
@@ -525,6 +550,23 @@ mod tests {
             }
         }
         h.join().unwrap();
+    }
+
+    #[test]
+    fn split_handle_traits() {
+        fn is_debug<S: std::fmt::Debug>() {}
+        fn is_unwind<S: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        // `Debug` and unwind safety are unconditional, like `std::sync::mpsc`
+        is_debug::<Sender<*mut ()>>();
+        is_debug::<Receiver<*mut ()>>();
+        is_unwind::<Sender<*mut ()>>();
+        is_unwind::<Receiver<*mut ()>>();
+        is_unwind::<Sender<&'static mut ()>>();
+        is_unwind::<Receiver<&'static mut ()>>();
+
+        let (tx, rx) = channel::<*mut ()>();
+        assert_eq!(format!("{tx:?}"), "Sender { .. }");
+        assert_eq!(format!("{rx:?}"), "Receiver { .. }");
     }
 
     #[test]
