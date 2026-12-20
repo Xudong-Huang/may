@@ -23,6 +23,19 @@ Decisions already made by the user:
   Linux multi-threaded benchmarks (see "mpsc performance"), so treat the
   original algorithm as the performance baseline/target when tuning or
   simplifying the current design.
+- **Original 0.2.0 `spmc` algorithm — same practical story, narrower perf
+  win.** It had the same pointer-packed head and `start` dereference, but
+  `len()` was already `unsafe` (so no safe-API stale deref) and `is_empty()`
+  never dereferenced a block; `may`'s `Local`/`Steal` usage kept the
+  single-producer `push` assumption. On hardware a successful recycled-address
+  `head` CAS still names the current `(block, id)` and post-CAS state is
+  re-read, but stale `tail_block`/`push_index` snapshots can claim
+  not-yet-pushed slots and hit the 10 ms sleep loop (or hang if no producer
+  follows); Rust provenance/Miri also flags the recycled pointer. Perf: origin
+  beats current only on concurrent public `pop` (`1p2c`: Linux 19.46 vs
+  24.50 ms, Windows 22.1 vs 30.9 ms); current is faster on single and `1p1c`,
+  and on Windows `bulk_pop` (18.4 -> 9.4 ms; Linux bulk tied). `may` itself
+  uses `local_pop`/`bulk_pop`/steal, not concurrent public `pop`.
 - Keep `spmc::BLOCK_SHIFT = 5` (`BLOCK_SIZE = 32`). Do not increase it for perf.
 - `may_queue` has breaking changes here; next release should be `0.3.0`
   (currently still `0.2.0` in `may_queue/Cargo.toml`, and root `Cargo.toml`
@@ -100,13 +113,20 @@ Trust the current code over those intermediate commits.
 1. **Safe multi-producer UB**: `Queue<T>` was public + `Sync` and
    `push(&self)` was safe, but assumed a single producer (`unsync_load` on tail
    + non-atomic slot writes). Safe code could race two `push` calls.
-2. **Head pointer ABA**: `head` packed `(block_ptr | id)` and used it as the
-   CAS expected value. Blocks were freed as soon as all slots were read, so a
-   stalled consumer could match a reused block address + same id. The code also
-   had 10 ms `sleep` loops in `pop`/`bulk_pop` to wait out the resulting
-   inconsistent state.
-3. **`len()` stale tail-block dereference**: reading a `tail.block` snapshot
-   and dereferencing `.start` after loading could hit a freed/reused block.
+2. **Head pointer ABA / stale snapshots**: `head` packed `(block_ptr | id)`
+   and used it as the CAS expected value. Blocks were freed as soon as all
+   slots were read, so a stalled consumer could match a reused block address +
+   same id. On hardware a successful CAS still refers to the current
+   `(block, id)` and post-CAS fields are re-read, so simple `pop` usually
+   behaves correctly; but stale `tail_block`/`push_index` snapshots can claim
+   not-yet-pushed slots (the 10 ms `sleep` loops in `pop`/`bulk_pop`, or a hang
+   when no producer follows), and Rust provenance/Miri flags the recycled
+   pointer.
+3. **`len()` stale head-block dereference**: reading a `head` snapshot and
+   dereferencing `.start` after loading could hit a freed/reused block. In
+   0.2.0 this was already `pub unsafe fn len` with a warning comment, though
+   the single-consumer/lifetime contract was vague; `is_empty()` does not
+   dereference.
 4. **`Steal::steal_into` self-check compared `&Arc` handle addresses** instead
    of the shared `Queue` allocation (`Arc::ptr_eq`).
 5. **Pointer packing/bit assumptions**: old code used low pointer bits for
@@ -401,7 +421,11 @@ intentionally changing public `BLOCK_SIZE`.
    `may` scheduler uses `local_pop`/`bulk_pop` and benefits (Linux single/1p1c
    faster than origin, bulk roughly tied). If further optimization is desired,
    focus on boundary handoff / block-pointer transfer without reintroducing
-   pointer ABA.
+   pointer ABA. The original 0.2.0 packed-pointer head still works under its
+   usage constraints (single producer, `len` unsafe) and is faster on public
+   `1p2c`; since performance is the first priority, consider recovering its
+   head-handoff layout (accepting provenance/Miri and stale-snapshot caveats)
+   or matching its `1p2c` speed in the index design.
 4. **32-bit soundness**: ring masking removed the deterministic switch-bit
    stall, but indices repeat every ~2^31 pushes on 32-bit. A thread stalled
    across a full cycle could still hit stale-snapshot ABA (theoretical, accepted
