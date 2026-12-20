@@ -584,16 +584,7 @@ impl<T> UnwindSafe for Steal<T> {}
 impl<T> RefUnwindSafe for Steal<T> {}
 
 impl<T> Local<T> {
-    /// Returns true if the queue has entries that can be stolen.
-    #[inline]
-    pub fn is_stealable(&self) -> bool {
-        !self.0.is_empty()
-    }
-
-    /// Returns false if there are any entries in the queue
-    ///
-    /// Separate to is_stealable so that refactors of is_stealable to "protect"
-    /// some tasks from stealing won't affect this
+    /// Returns true if there are any entries in the queue.
     #[inline]
     pub fn has_tasks(&self) -> bool {
         !self.0.is_empty()
