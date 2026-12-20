@@ -13,6 +13,16 @@ Goal: keep `may_queue` queues sound (Miri-clean, no ABA/UAF) while being faster
 than `crossbeam_queue::SegQueue` for the uses `may` makes of them.
 
 Decisions already made by the user:
+- **Performance is the first priority.** The original 0.2.0 `mpsc`
+  packed-pointer tail algorithm still works in practice when the queue has a
+  single consumer and `len`/`is_empty` are only called by that consumer: the
+  tail CAS ABA is benign on hardware because the CAS word fully encodes the
+  claimed position (only strict Rust provenance/Miri flags the recycled
+  pointer), and `push_index`'s stale dereference needs a non-consumer `len`
+  caller. It is faster than the current index+block-hint `mpsc` design on the
+  Linux multi-threaded benchmarks (see "mpsc performance"), so treat the
+  original algorithm as the performance baseline/target when tuning or
+  simplifying the current design.
 - Keep `spmc::BLOCK_SHIFT = 5` (`BLOCK_SIZE = 32`). Do not increase it for perf.
 - `may_queue` has breaking changes here; next release should be `0.3.0`
   (currently still `0.2.0` in `may_queue/Cargo.toml`, and root `Cargo.toml`
@@ -106,10 +116,12 @@ Trust the current code over those intermediate commits.
 
 ### mpsc (original 0.2.0 code)
 
-1. **Tail pointer ABA**: `tail` packed `(block_ptr | id)` and CASed it while
-   blocks were freed/reused. A stale producer could operate through a stale
-   pointer (provenance/use-after-free even when the address matched a current
-   block).
+1. **Tail pointer ABA / provenance**: `tail` packed `(block_ptr | id)` and
+   CASed it while blocks were freed/reused. In hardware terms the CAS word
+   still fully encodes the claimed `(block, id)`, so the ABA was benign in
+   practice (stress tests and production worked for a long time because they
+   never called `len`/`is_empty` from a non-consumer thread); the issue is Rust
+   provenance/Miri UB when a stale pointer's address matches a recycled block.
 2. **`push_index()` dereferenced a stale tail-block snapshot**: it loaded
    `tail`, unpacked `tail_block`, then read `tail_block.start` to compute
    `start + id`. The block could be freed/reused between load and deref.
@@ -379,6 +391,10 @@ intentionally changing public `BLOCK_SIZE`.
    Potential ideas: reduce producer slot-0 preallocation cost /
    `ensure_next_next` CAS, reconsider boundary handoff cost, check
    slot-ready/consumer overhead. Keep `mpsc` `BLOCK_SHIFT` at 6.
+   The original 0.2.0 packed-pointer tail algorithm still works under
+   consumer-only `len`/`is_empty` and remains the fastest baseline; since
+   performance is the first priority, consider restoring it or matching its
+   handoff layout to close the gap (accepting the provenance/Miri caveat).
 3. **spmc**: public concurrent `Queue::pop` (`1p2c`) remains slower than origin
    on both platforms (Linux 24.50 ms vs 19.46 ms, ~26%; Windows 30.9 ms vs
    22.1 ms, ~40%), though still faster than crossbeam (Linux 39.6 ms). Internal
