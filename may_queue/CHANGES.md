@@ -12,14 +12,15 @@ Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 
 ### Added
 
-- Add `Sender`/`Receiver` split halves and `channel` to `spmc`: the non-cloneable `Sender` pushes through `&mut self`, while the cloneable `Receiver` supports concurrent `pop`/`bulk_pop`
-- Add `Sender`/`Receiver` split halves and `channel` to `mpsc`: `Sender` is cloneable, `Send`, and `Sync` for `T: Send`, while `Receiver` is `!Sync` and exposes safe `pop`/`bulk_pop`/`peek`
-- Implement unconditional `Debug` (opaque, `Sender { .. }`/`Receiver { .. }`), `UnwindSafe`, and `RefUnwindSafe` for the split `Sender`/`Receiver` handles of `spsc`, `mpsc`, and `spmc`, matching `std::sync::mpsc`; also implement `RefUnwindSafe` for `spsc::Queue` and `spmc::Queue`
+- Add `Sender`/`Receiver` split halves and `channel` to `spmc`: the non-cloneable `!Sync` `Sender` pushes through `&self` (interior mutability), while the cloneable `Receiver` supports concurrent `pop`/`bulk_pop`
+- Add `Sender`/`Receiver` split halves and `channel` to `mpsc`: `Sender` is cloneable, `Send`, and `Sync` for `T: Send`, while `Receiver` is `!Sync` and exposes safe `&self` `pop`/`bulk_pop` and `&mut self` `peek`
+- Implement unconditional `Debug` (opaque, `Sender { .. }`/`Receiver { .. }`/`Local { .. }`/`Steal { .. }`), `UnwindSafe`, and `RefUnwindSafe` for the split `Sender`/`Receiver` handles of `spsc`, `mpsc`, and `spmc` and for `spmc::Local`/`Steal`, matching `std::sync::mpsc`; also implement `RefUnwindSafe` for `spsc::Queue` and `spmc::Queue`
 - Add stable `spsc` tests for `Receiver::peek` and for dropping a non-empty queue across blocks
 - Add stable `spmc` tests for block boundaries, bulk popping, value drops, and concurrent local/steal stress; tighten `spmc` docs and add debug assertions/backoff in `bulk_pop`
 
 ### Changed
 
+- Change handle operations to take `&self` instead of `&mut self` (`Sender::push`, `Receiver::pop`/`bulk_pop`, `Local::push_back`/`pop`); `Steal::steal_into` now takes `dst: &Local<T>`, `Receiver::peek` now takes `&mut self` so the returned reference cannot alias `pop`, and `spmc::Sender`/`Local` are `!Sync` to keep a single producer
 - Rename the internal `mpsc` head position type from `Position` to `Head`
 - Remove the unsafe `spsc::Queue::peek` and add a safe `spsc::Receiver::peek` method
 - Cache-pad the `spsc` head position so consumer head updates do not false-share with the producer-only `inner_cache` fields

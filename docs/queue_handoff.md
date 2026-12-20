@@ -127,7 +127,8 @@ Trust the current code over those intermediate commits.
   code to call `push`/`pop` from multiple threads despite single-producer /
   single-consumer unsynchronized accesses. It is now `!Sync` (`PhantomData<Cell<()>>`),
   and split `Sender`/`Receiver` are `Send` but `!Sync` and not cloneable.
-- The unsafe `Queue::peek` was replaced by a safe `Receiver::peek` (borrow-tied).
+- The unsafe `Queue::peek` was replaced by a safe `Receiver::peek` (borrow-tied
+  via `&mut self` so `pop(&self)` cannot alias it).
 - `bulk_pop` did not handle `usize` index wrap without overflow/underflow; it
   now uses wrapping arithmetic and `bulk_range` with wrap tests.
 - Head position cache-padded, redundant release fence removed, `inner_cache`
@@ -205,8 +206,11 @@ Trust the current code over those intermediate commits.
 - `len` no longer dereferences any block. `Queue::push` is unsafe
   (single-producer requirement).
 - `Steal::steal_into` uses `Arc::ptr_eq`.
-- Split API: `Queue::split`/`channel` return non-cloneable `Sender` (`push(&mut
-  self)`) and cloneable multi-consumer `Receiver` (`pop`/`bulk_pop`).
+- Split API: `Queue::split`/`channel` return a non-cloneable, `!Sync` `Sender`
+  (`push(&self)` through interior mutability) and a cloneable multi-consumer
+  `Receiver` (`pop`/`bulk_pop`).
+- `Local`/`Steal` handle methods take `&self` (`Local` is `!Sync`;
+  `Steal::steal_into` takes `dst: &Local<T>`).
 - Stable tests in `spmc::tests`: boundaries, bulk boundaries, drop counts,
   split multi-consumer/bulk, local/steal stress, and `index_wrap` (starts at
   `HEAD_SWITCH - BLOCK_SIZE` and crosses wrap through pop/bulk/local_pop).
@@ -279,11 +283,11 @@ itself uses `bulk_pop`/`local_pop`, not concurrent public `pop`.
 - `push_index()` is `tail.index.load(Acquire) & INDEX_MASK`, no block
   dereference.
 - `pop`/`bulk_pop` are `unsafe fn` requiring single-consumer use; `peek` was
-  removed from `Queue` and is exposed safely as `Receiver::peek` (borrow tied,
-  `Receiver` is `!Sync`). `len`/`is_empty` remain safe and only read atomic
-  indices; `len` is `wrap_distance(head, push_index)` and `is_empty` uses
-  equality. Split API: cloneable `Sender` (`Send + Sync` for `T: Send`),
-  `!Sync` `Receiver`, `channel`.
+  removed from `Queue` and is exposed safely as `Receiver::peek` (borrow tied
+  via `&mut self`, `Receiver` is `!Sync`). `len`/`is_empty` remain safe and
+  only read atomic indices; `len` is `wrap_distance(head, push_index)` and
+  `is_empty` uses equality. Split API: cloneable `Sender` (`Send + Sync` for
+  `T: Send`), `!Sync` `Receiver` (`pop`/`bulk_pop` take `&self`), `channel`.
 - `bulk_pop`: `fast_bulk_pop` tries ready slots within the current block,
   masks `new_index`, and moves/frees block when `new_index & BLOCK_MASK == 0`;
   fallback combines `wrap_distance(pop_index, push_index)` capped at

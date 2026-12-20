@@ -3,7 +3,7 @@ use smallvec::SmallVec;
 
 use crate::atomic::{AtomicPtr, AtomicUsize};
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
@@ -422,11 +422,20 @@ impl<T> Drop for Queue<T> {
     }
 }
 
-/// The producing half of a split [`Queue`]. It is `Send` and `Sync` for
-/// `T: Send` but neither cloneable nor usable for concurrent pushes: `push`
-/// requires `&mut self`.
+/// The producing half of a split [`Queue`]. It is `Send` for `T: Send`, but
+/// not cloneable and not `Sync`: `push` takes `&self` and uses interior
+/// mutability (like [`Cell`]), so it can be moved between threads but only
+/// one thread at a time can push.
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<may_queue::spmc::Sender<i32>>();
+/// ```
 pub struct Sender<T> {
     queue: Arc<Queue<T>>,
+    // `Cell<()>` is `Send` but `!Sync`. `push` performs unsynchronized
+    // producer-side access, so the handle must never be shared between threads.
+    _not_sync: PhantomData<Cell<()>>,
 }
 
 /// The consuming half of a split [`Queue`]. It is cloneable and may be used
@@ -466,9 +475,10 @@ impl<T> RefUnwindSafe for Receiver<T> {}
 
 impl<T> Sender<T> {
     /// Push a value to the queue.
-    pub fn push(&mut self, v: T) {
-        // SAFETY: `Sender` is not cloneable and `&mut self` guarantees a
-        // single producer at a time.
+    pub fn push(&self, v: T) {
+        // SAFETY: `Sender` is not cloneable and `!Sync`, so at most one thread
+        // can call `push` at a time; `push` does not call user code, so calls
+        // on a thread cannot overlap either.
         unsafe { self.queue.push(v) }
     }
 
@@ -517,6 +527,7 @@ impl<T> Queue<T> {
         (
             Sender {
                 queue: queue.clone(),
+                _not_sync: PhantomData,
             },
             Receiver { queue },
         )
@@ -532,7 +543,7 @@ pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
 pub fn local<T: 'static>() -> (Steal<T>, Local<T>) {
     let inner = Arc::new(Queue::new());
 
-    let local = Local(inner.clone());
+    let local = Local(inner.clone(), PhantomData);
 
     let remote = Steal(inner);
 
@@ -540,10 +551,37 @@ pub fn local<T: 'static>() -> (Steal<T>, Local<T>) {
 }
 
 /// Producer handle. May only be used from a single thread.
-pub struct Local<T: 'static>(Arc<Queue<T>>);
+///
+/// `push_back`/`pop` take `&self` and use interior mutability (like [`Cell`]),
+/// so the handle is `!Sync` and cannot be shared between threads.
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<may_queue::spmc::Local<i32>>();
+/// ```
+pub struct Local<T: 'static>(Arc<Queue<T>>, PhantomData<Cell<()>>);
 
 /// Consumer handle. May be used from many threads.
 pub struct Steal<T: 'static>(Arc<Queue<T>>);
+
+impl<T> fmt::Debug for Local<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Local {{ .. }}")
+    }
+}
+
+impl<T> fmt::Debug for Steal<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Steal {{ .. }}")
+    }
+}
+
+// Matching the split handles, `Debug` and unwind safety are unconditional; the
+// `Cell<()>` marker on `Local` only keeps it `!Sync`.
+impl<T> UnwindSafe for Local<T> {}
+impl<T> RefUnwindSafe for Local<T> {}
+impl<T> UnwindSafe for Steal<T> {}
+impl<T> RefUnwindSafe for Steal<T> {}
 
 impl<T> Local<T> {
     /// Returns true if the queue has entries that can be stolen.
@@ -563,15 +601,16 @@ impl<T> Local<T> {
 
     /// Pushes a task to the back of the local queue
     #[inline]
-    pub fn push_back(&mut self, task: T) {
-        // SAFETY: `Local` is the unique producer handle for the queue and
-        // `&mut self` guarantees no concurrent call can be in progress.
+    pub fn push_back(&self, task: T) {
+        // SAFETY: `Local` is the unique producer handle for the queue and is
+        // `!Sync`, so at most one thread can call `push_back` at a time;
+        // `push_back` does not call user code, so calls cannot overlap.
         unsafe { self.0.push(task) }
     }
 
     /// Pops a task from the local queue.
     #[inline]
-    pub fn pop(&mut self) -> Option<T> {
+    pub fn pop(&self) -> Option<T> {
         self.0.local_pop()
     }
 }
@@ -588,7 +627,7 @@ impl<T> Steal<T> {
     /// one), or `None` if the queue is empty. The remaining tasks are pushed
     /// into `dst` in FIFO order.
     #[inline]
-    pub fn steal_into(&self, dst: &mut Local<T>) -> Option<T> {
+    pub fn steal_into(&self, dst: &Local<T>) -> Option<T> {
         if Arc::ptr_eq(&self.0, &dst.0) {
             return None;
         }
@@ -728,13 +767,11 @@ mod tests {
         fn is_debug<S: std::fmt::Debug>() {}
         fn is_unwind<S: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
         is_send::<Sender<usize>>();
-        is_sync::<Sender<usize>>();
         is_clone::<Receiver<usize>>();
         is_send::<Receiver<usize>>();
         is_sync::<Receiver<usize>>();
         // `T: Send` is enough even when `T` is `!Sync`
         is_send::<Sender<std::cell::Cell<u8>>>();
-        is_sync::<Sender<std::cell::Cell<u8>>>();
         is_clone::<Receiver<std::cell::Cell<u8>>>();
         is_send::<Receiver<std::cell::Cell<u8>>>();
         is_sync::<Receiver<std::cell::Cell<u8>>>();
@@ -752,8 +789,31 @@ mod tests {
     }
 
     #[test]
+    fn local_traits() {
+        fn is_send<S: Send>() {}
+        fn is_sync<S: Sync>() {}
+        fn is_clone<S: Clone>() {}
+        fn is_debug<S: std::fmt::Debug>() {}
+        fn is_unwind<S: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        is_send::<Local<usize>>();
+        is_clone::<Steal<usize>>();
+        is_send::<Steal<usize>>();
+        is_sync::<Steal<usize>>();
+        is_debug::<Local<*mut ()>>();
+        is_debug::<Steal<*mut ()>>();
+        is_unwind::<Local<*mut ()>>();
+        is_unwind::<Steal<*mut ()>>();
+        is_unwind::<Local<&'static mut ()>>();
+        is_unwind::<Steal<&'static mut ()>>();
+
+        let (steal, local) = local::<*mut ()>();
+        assert_eq!(format!("{local:?}"), "Local { .. }");
+        assert_eq!(format!("{steal:?}"), "Steal { .. }");
+    }
+
+    #[test]
     fn split_bulk_pop() {
-        let (mut tx, rx) = channel::<usize>();
+        let (tx, rx) = channel::<usize>();
         for i in 0..100 {
             tx.push(i);
         }
@@ -773,7 +833,7 @@ mod tests {
 
     #[test]
     fn split_multi_consumer() {
-        let (mut tx, rx) = channel::<usize>();
+        let (tx, rx) = channel::<usize>();
         let total = if cfg!(miri) { 200 } else { 10_000 };
         for i in 0..total {
             tx.push(i);
@@ -801,7 +861,7 @@ mod tests {
 
     #[test]
     fn local_and_steal_stress() {
-        let (steal, mut owner) = super::local::<usize>();
+        let (steal, owner) = super::local::<usize>();
         let total = if cfg!(miri) { 500 } else { 50_000 };
         let done = Arc::new(AtomicBool::new(false));
         let collected = Arc::new(Mutex::new(Vec::new()));
@@ -812,10 +872,10 @@ mod tests {
             let done = done.clone();
             let collected = collected.clone();
             handles.push(thread::spawn(move || {
-                let (_unused, mut dst) = super::local::<usize>();
+                let (_unused, dst) = super::local::<usize>();
                 let mut values = Vec::new();
                 loop {
-                    if let Some(v) = stealer.steal_into(&mut dst) {
+                    if let Some(v) = stealer.steal_into(&dst) {
                         values.push(v);
                     }
                     while let Some(v) = dst.pop() {
@@ -896,9 +956,9 @@ mod test {
 
     #[test]
     fn same_queue_steal_is_noop() {
-        let (steal, mut local) = crate::spmc::local();
+        let (steal, local) = crate::spmc::local();
         local.push_back(1);
-        assert!(steal.steal_into(&mut local).is_none());
+        assert!(steal.steal_into(&local).is_none());
         assert_eq!(local.pop(), Some(1));
         assert!(local.pop().is_none());
         assert!(steal.is_empty());

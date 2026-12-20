@@ -541,9 +541,10 @@ impl<T> Sender<T> {
 
 impl<T> Receiver<T> {
     /// Pop a value from the queue.
-    pub fn pop(&mut self) -> Option<T> {
-        // SAFETY: `Receiver` is `!Sync` and `&mut self` makes this the sole
-        // consumer.
+    pub fn pop(&self) -> Option<T> {
+        // SAFETY: `Receiver` is `!Sync` and not cloneable, so `&self` cannot
+        // be shared with another thread and no other consumer can run
+        // concurrently.
         unsafe { self.queue.pop() }
     }
 
@@ -552,16 +553,17 @@ impl<T> Receiver<T> {
     /// The returned `SmallVec` stores up to `BLOCK_SIZE` values inline, so
     /// calling this with a large `T` on a small stack can use
     /// `size_of::<T>() * BLOCK_SIZE` bytes of stack.
-    pub fn bulk_pop(&mut self) -> SmallVec<[T; BLOCK_SIZE]> {
-        // SAFETY: `Receiver` is `!Sync` and `&mut self` makes this the sole
-        // consumer.
+    pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+        // SAFETY: `Receiver` is `!Sync` and not cloneable, so `&self` cannot
+        // be shared with another thread and no other consumer can run
+        // concurrently.
         unsafe { self.queue.bulk_pop() }
     }
 
     /// Peek at the head value without popping it.
     ///
-    /// The returned reference borrows `self`, so `pop`/`bulk_pop` cannot run
-    /// while it is alive.
+    /// The returned reference borrows `self` mutably, so `pop`/`bulk_pop`
+    /// cannot run while it is alive.
     ///
     /// ```compile_fail
     /// use may_queue::mpsc::channel;
@@ -572,10 +574,11 @@ impl<T> Receiver<T> {
     /// let _ = rx.pop();
     /// assert!(v.is_some());
     /// ```
-    pub fn peek(&self) -> Option<&T> {
-        // SAFETY: `Receiver` is `!Sync`, and `pop`/`bulk_pop` require `&mut
-        // self`, so no consumer mutation can run while the borrow is alive.
-        // The producer only writes tail slots and cannot free the head block.
+    pub fn peek(&mut self) -> Option<&T> {
+        // SAFETY: `Receiver` is `!Sync`, and `&mut self` makes `self` the
+        // unique consumer access, so no pop/bulk_pop can run while the borrow
+        // is alive. The producer only writes tail slots and cannot free the
+        // head block.
         unsafe { self.queue.peek_unchecked() }
     }
 
@@ -676,7 +679,7 @@ mod tests {
 
     #[test]
     fn split_multi_producer() {
-        let (tx, mut rx) = channel::<usize>();
+        let (tx, rx) = channel::<usize>();
         let tx2 = tx.clone();
         let h1 = thread::spawn(move || {
             for i in 0..500usize {
@@ -716,7 +719,7 @@ mod tests {
 
     #[test]
     fn receiver_bulk_pop() {
-        let (tx, mut rx) = channel::<usize>();
+        let (tx, rx) = channel::<usize>();
         let total = BLOCK_SIZE + 3;
         for i in 0..total {
             tx.push(i);

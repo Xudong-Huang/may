@@ -361,13 +361,13 @@ pub struct Receiver<T> {
     _not_sync: PhantomData<Cell<()>>,
 }
 
-// SAFETY: `Sender` is `!Sync` and not cloneable, and `push` takes `&mut self`
-// (`len`/`is_empty` only perform atomic loads), so at most one thread can
-// produce at a time. `T: Send` allows pushed values to cross threads.
+// SAFETY: `Sender` is `!Sync` and not cloneable; `push` takes `&self` but uses
+// interior mutability, so at most one thread can produce at a time. `T: Send`
+// allows pushed values to cross threads.
 unsafe impl<T: Send> Send for Sender<T> {}
-// SAFETY: `Receiver` is `!Sync` and not cloneable, and `pop`/`bulk_pop` take
-// `&mut self` (`len`/`is_empty` only perform atomic loads), so at most one
-// thread can consume at a time.
+// SAFETY: `Receiver` is `!Sync` and not cloneable; `pop`/`bulk_pop` take
+// `&self` but use interior mutability, and `peek` requires `&mut self` so no
+// reference can outlive a pop, so at most one thread can consume at a time.
 unsafe impl<T: Send> Send for Receiver<T> {}
 
 // Matches `std::sync::mpsc`: `Debug` does not require `T: Debug`.
@@ -392,7 +392,7 @@ impl<T> RefUnwindSafe for Receiver<T> {}
 
 impl<T> Sender<T> {
     /// push a value to the queue
-    pub fn push(&mut self, v: T) {
+    pub fn push(&self, v: T) {
         self.queue.push(v)
     }
 
@@ -410,28 +410,29 @@ impl<T> Sender<T> {
 impl<T> Receiver<T> {
     /// Peek at the head value without popping it.
     ///
-    /// The returned reference borrows `self`, so `pop`/`bulk_pop` cannot run
-    /// while it is alive. The producer may continue pushing to the tail.
+    /// The returned reference borrows `self` mutably, so `pop`/`bulk_pop`
+    /// cannot run while it is alive. The producer may continue pushing to the
+    /// tail.
     ///
     /// ```compile_fail
     /// use may_queue::spsc::channel;
     ///
-    /// let (mut tx, mut rx) = channel::<i32>();
+    /// let (tx, mut rx) = channel::<i32>();
     /// tx.push(1);
     /// let v = rx.peek();
     /// let _ = rx.pop();
     /// assert!(v.is_some());
     /// ```
-    pub fn peek(&self) -> Option<&T> {
-        // SAFETY: `Receiver` is `!Sync`, and `pop`/`bulk_pop` require `&mut
-        // self`, so no consumer mutation can run while the borrow is alive.
-        // The producer only writes tail slots and cannot reclaim the head
-        // block while the head index is unchanged.
+    pub fn peek(&mut self) -> Option<&T> {
+        // SAFETY: `Receiver` is `!Sync`, and `&mut self` makes `self` the
+        // unique consumer access, so no pop/bulk_pop can run while the borrow
+        // is alive. The producer only writes tail slots and cannot reclaim the
+        // head block while the head index is unchanged.
         unsafe { self.queue.peek_unchecked() }
     }
 
     /// pop a value from the queue
-    pub fn pop(&mut self) -> Option<T> {
+    pub fn pop(&self) -> Option<T> {
         self.queue.pop()
     }
 
@@ -440,7 +441,7 @@ impl<T> Receiver<T> {
     /// Like [`Queue::bulk_pop`], up to `BLOCK_SIZE` values are returned inline
     /// in the `SmallVec`, which can use a large amount of stack for a large
     /// `T`.
-    pub fn bulk_pop(&mut self) -> SmallVec<[T; BLOCK_SIZE]> {
+    pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         self.queue.bulk_pop()
     }
 
@@ -536,7 +537,7 @@ mod tests {
         // `T: Send` is enough even when `T` is `!Sync`
         is_send::<Sender<std::cell::Cell<u8>>>();
         is_send::<Receiver<std::cell::Cell<u8>>>();
-        let (mut tx, mut rx) = Queue::new().split();
+        let (tx, rx) = Queue::new().split();
         let h = std::thread::spawn(move || {
             for i in 0..1000usize {
                 tx.push(i);
@@ -571,7 +572,7 @@ mod tests {
 
     #[test]
     fn receiver_peek() {
-        let (mut tx, mut rx) = Queue::new().split();
+        let (tx, mut rx) = Queue::new().split();
         assert_eq!(rx.peek(), None);
         tx.push(7);
         assert_eq!(rx.peek(), Some(&7));
@@ -691,7 +692,7 @@ mod bench {
     #[bench]
     fn bulk_pop_1p1c_bench(b: &mut Bencher) {
         b.iter(|| {
-            let (mut tx, mut rx) = Queue::new().split();
+            let (tx, rx) = Queue::new().split();
             let total_work: usize = if cfg!(miri) { 200 } else { 1_000_000 };
             // create worker threads that generate mono increasing index
             thread::spawn(move || {
@@ -725,7 +726,7 @@ mod bench {
     #[bench]
     fn multi_1p1c_test(b: &mut Bencher) {
         b.iter(|| {
-            let (mut tx, mut rx) = Queue::new().split();
+            let (tx, rx) = Queue::new().split();
             let total_work: usize = if cfg!(miri) { 200 } else { 1_000_000 };
             // create worker threads that generate mono increasing index
             thread::spawn(move || {
