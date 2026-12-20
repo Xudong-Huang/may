@@ -607,9 +607,10 @@ impl<T> Local<T> {
 }
 
 impl<T> Steal<T> {
+    /// Returns true if there are any entries in the queue.
     #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    pub fn has_tasks(&self) -> bool {
+        !self.0.is_empty()
     }
 
     /// Steals a batch of tasks from `self` and places all but one into `dst`.
@@ -872,7 +873,7 @@ mod tests {
                     while let Some(v) = dst.pop() {
                         values.push(v);
                     }
-                    if done.load(Ordering::Acquire) && stealer.is_empty() {
+                    if done.load(Ordering::Acquire) && !stealer.has_tasks() {
                         break;
                     }
                     thread::yield_now();
@@ -901,7 +902,7 @@ mod tests {
         values.extend(collected.lock().unwrap().iter().copied());
         values.sort_unstable();
         assert_eq!(values, (0..total).collect::<Vec<_>>());
-        assert!(steal.is_empty());
+        assert!(!steal.has_tasks());
     }
 }
 
@@ -952,7 +953,7 @@ mod test {
         assert!(steal.steal_into(&local).is_none());
         assert_eq!(local.pop(), Some(1));
         assert!(local.pop().is_none());
-        assert!(steal.is_empty());
+        assert!(!steal.has_tasks());
     }
 
     #[bench]
