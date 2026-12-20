@@ -19,6 +19,9 @@ Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 - Implement unconditional `Debug` (opaque, `Sender { .. }`/`Receiver { .. }`/`Local { .. }`/`Steal { .. }`), `UnwindSafe`, and `RefUnwindSafe` for the split `Sender`/`Receiver` handles of `spsc`, `mpsc`, and `spmc` and for `spmc::Local`/`Steal`, matching `std::sync::mpsc`; also implement `RefUnwindSafe` for `spsc::Queue` and `spmc::Queue`
 - Add stable `spsc` tests for `Receiver::peek` and for dropping a non-empty queue across blocks
 - Add stable `spmc` tests for block boundaries, bulk popping, value drops, and concurrent local/steal stress; tighten `spmc` docs and add debug assertions/backoff in `bulk_pop`
+- Expose `mpsc::BLOCK_MASK` and `mpsc::BLOCK_SHIFT` alongside `BLOCK_SIZE`, matching `spsc`/`spmc`
+- Add `mpsc` tests for value-drop accounting across block boundaries and index wrap, concurrent `len` bounds, and reentrant `peek_with`/`bulk_pop` panics
+- Add an `spmc` small-stack regression test and directed `Steal::steal_into` ordering coverage; move `spmc` `queue_sanity` and `same_queue_steal_is_noop` out of the nightly-only test module so they run on stable
 
 ### Changed
 
@@ -37,6 +40,9 @@ Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 - Mark `spmc::Queue::push` unsafe and document its single-producer requirement; `Local::push_back` remains the safe entry point
 - Remove the unused `spmc::Local::is_stealable` method, which duplicated `Local::has_tasks`, and rename `spmc::Steal::is_empty` to `has_tasks` for consistency
 - Enable `#![deny(missing_docs)]` and document the crate, modules, block-size constants, and `mpsc_list_v1::Entry`
+- Remove the redundant release fence from `mpsc` slot publication; the `Release` store on the ready flag already publishes the slot value
+- Document `mpsc` `len`/`is_empty` approximate semantics, `bulk_pop` stack and producer-wait behavior, and the item-wise `Drop` drain rationale; also document `spmc` `bulk_pop`/`Steal::steal_into` inline `SmallVec` stack cost, approximate `len`/`has_tasks` semantics, clarify `steal_into` batch/ordering and same-queue no-op semantics, document `Local`'s drop panic contract, and note why `spmc` receivers have no peek APIs
+- Share the reservation and block-handoff loop between `spmc::Queue::pop` and `local_pop`
 
 ### Removed
 
@@ -52,3 +58,4 @@ Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 - Fix `spmc::Steal::steal_into` self-steal detection to compare the shared `Queue` allocation with `Arc::ptr_eq` instead of comparing the handle addresses
 - Track the `spmc` head as a monotonic index with a separate block-pointer hint (updated under a rare block-switch flag), eliminating the head pointer ABA race without deferred reclamation, per-pop table lookups, or pointer tagging; use the top bit of `usize` for the switch flag so 32-bit targets compile
 - Store the `spmc` tail as a monotonic index atomic plus a producer-only block pointer, removing the torn `tail.index`/`tail.block` snapshots and the 10ms post-CAS sleep loops in `pop`/`bulk_pop`
+- Use `Release` stores for `mpsc` head-index updates so concurrent `len`/`is_empty` loads cannot observe a stale tail index and wrap
