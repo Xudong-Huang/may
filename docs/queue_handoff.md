@@ -211,7 +211,9 @@ Trust the current code over those intermediate commits.
   split multi-consumer/bulk, local/steal stress, and `index_wrap` (starts at
   `HEAD_SWITCH - BLOCK_SIZE` and crosses wrap through pop/bulk/local_pop).
 
-### spmc performance (HEAD with BLOCK_SHIFT=5, latest 3-round medians)
+### spmc performance (HEAD with BLOCK_SHIFT=5, 3-round medians)
+
+Previous data, measured on Windows:
 
 | Bench | Origin (`fa4e4b3`) | Current | Crossbeam `SegQueue` |
 |---|---:|---:|---:|
@@ -220,7 +222,24 @@ Trust the current code over those intermediate commits.
 | `multi_1p2c_test` | 22.1 ms | ~30.9 ms | ~57.2 ms |
 | `bulk_1p2c_test` | 18.4 ms | ~9.4 ms | — |
 
-`BLOCK_SHIFT` experiments (source restored; keep 5):
+Linux host (Linux 5.15.0-139-generic x86_64, i7-12700K, 20 logical CPUs,
+nightly 1.102.0-nightly (2026-12-13), 3 alternating rounds; origin benchmarked
+from a `fa4e4b3` worktree):
+
+| Bench | Origin (`fa4e4b3`) | Current | Crossbeam `SegQueue` |
+|---|---:|---:|---:|
+| `single_thread_test` | 11.36 ns | 10.09 ns | — |
+| `multi_1p1c_test` | 15.05 ms | 14.23 ms | 51.4 ms |
+| `multi_1p2c_test` | 19.46 ms | 24.50 ms | 39.6 ms |
+| `bulk_1p2c_test` | 9.06 ms | 8.95 ms | — |
+
+Crossbeam values are the current-binary control rows. The origin binary's
+identical crossbeam rows measured 58.0 ms (1p1c) and 39.4 ms (1p2c), so
+cross-binary noise is ~10-13% on 1p1c. On Linux, current is slightly faster
+than origin on single/1p1c, roughly tied on bulk, and ~26% slower on 1p2c
+(crossbeam is ~1.6x slower than current there).
+
+`BLOCK_SHIFT` experiments (measured on Windows; source restored; keep 5):
 - shift 6: single 10.8 ns, 1p1c 13.15 ms, 1p2c 28.2 ms, bulk 6.27 ms
 - shift 7: single 10.7 ns, 1p1c 13.09 ms, 1p2c 26.6 ms, bulk 4.20 ms
 Tradeoffs: `BLOCK_SIZE` is public, `bulk_pop` returns `SmallVec<[T; BLOCK_SIZE]>`
@@ -271,10 +290,12 @@ itself uses `bulk_pop`/`local_pop`, not concurrent public `pop`.
   `BLOCK_SIZE - offset` with `copy_to_bulk(pop, len)`. `bulk_end` was removed.
 - `Queue::drop` drains via unsafe `pop`; expects equal masked head/tail index
   and block; frees final block, its next block, and `next.next` if non-null
-  (slot-0 preallocation may leave one extra prefetched block), then
-  `swap_and_free_old_block(null)`.
-- Consumer still delays freeing a consumed block by one block
-  (`old_block: AtomicPtr`) to keep producer `wait_next_block` valid.
+  (slot-0 preallocation may leave one extra prefetched block).
+- Consumer frees a completed block immediately at the boundary: it loads
+  `head.next`, stores `head.block = next`, then drops the old block. The old
+  `old_block` one-block delayed reclamation was removed: producers read
+  `block.next` and run `ensure_next_next` before publishing the last slot
+  ready, so no producer accesses a block after the consumer can finish it.
 - `mpsc_list.rs` was removed; `mpsc_list_v1.rs` remains (used by `timeout_list`).
 
 ### mpsc call-site updates for unsafe pop/bulk_pop
@@ -290,7 +311,9 @@ Safety comments were added at all callers:
 - `may_queue/src/mpsc.rs` tests/benches and
   `may_queue/tests/block_alloc_stack.rs`.
 
-### mpsc performance (latest 3-round medians, high variance)
+### mpsc performance (3-round medians, high variance)
+
+Previous data, measured on Windows:
 
 | Bench | Origin (`fa4e4b3`) | Current | Crossbeam |
 |---|---:|---:|---:|
@@ -300,10 +323,34 @@ Safety comments were added at all callers:
 | `bulk_pop_1p1c_bench` | 37.0 ms | ~38.7 ms | — |
 | `bulk_2p1c_test` | 34.6 ms | ~37.8 ms | — |
 
-mpsc is ~1.9x faster than crossbeam on 2p1c, but ~20–25% slower on 1p1c in the
-latest medians (high variance; run multiple alternating rounds with crossbeam
-control rows). `mpsc` `BLOCK_SHIFT` stays 6 unless intentionally changing public
-`BLOCK_SIZE`.
+Linux host (same host/config as spmc above; 3 alternating rounds):
+
+| Bench | Origin (`fa4e4b3`) | Current | Crossbeam |
+|---|---:|---:|---:|
+| `single_thread_test` | 8.74 ns | 8.99 ns | — |
+| `multi_1p1c_test` | 23.83 ms | 25.98 ms | 53.1 ms |
+| `multi_2p1c_test` | 28.56 ms | 34.31 ms | 50.3 ms |
+| `bulk_pop_1p1c_bench` | 20.32 ms | 21.77 ms | — |
+| `bulk_2p1c_test` | 23.85 ms | 30.18 ms | — |
+
+Crossbeam values are the current-binary control rows; the origin binary's
+crossbeam rows measured 60.1 ms (1p1c) and 53.6 ms (2p1c).
+
+After removing `old_block` (3 rounds on the same host): `multi_1p1c_test`
+25.86 ms (rounds 24.92/26.76/25.86; crossbeam control 59.1 ms) and
+`multi_2p1c_test` 32.06 ms (rounds 32.06/33.05/31.95; crossbeam control
+51.8 ms). Compared with the pre-removal numbers above, 1p1c is unchanged
+(within noise) and 2p1c improved ~6.6% (34.31 -> 32.06 ms).
+
+Windows: mpsc is ~1.9x faster than crossbeam on 2p1c, but ~20–25% slower on
+1p1c in the latest medians (high variance; run multiple alternating rounds with
+crossbeam control rows). Linux: current is ~2.0x faster than crossbeam on 1p1c
+and ~1.5x faster on 2p1c, but origin is faster than current on every
+multi-threaded bench (1p1c ~9%, 2p1c ~20%, bulk_pop_1p1c ~7%, bulk_2p1c ~27%).
+Cross-binary crossbeam controls differed by ~6–12%, so the 2p1c and bulk_2p1c
+gaps look real (rounds were fairly consistent); unlike Windows, where current
+was ~11% faster than origin on 2p1c. `mpsc` `BLOCK_SHIFT` stays 6 unless
+intentionally changing public `BLOCK_SIZE`.
 
 ## Open items / next steps
 
@@ -315,14 +362,21 @@ control rows). `mpsc` `BLOCK_SHIFT` stays 6 unless intentionally changing public
    otherwise). Note `may_queue/CHANGES.md` now uses Keep a Changelog format;
    root `CHANGES.md` was also converted (dates derived from git tags; tag
    `0.3.0` shows `2016-12-29` before `0.2.0`, an existing tag-date anomaly).
-2. **mpsc perf**: `1p1c` is still slower than crossbeam (~20–25% in latest
-   medians); verify with more rounds. Potential ideas: reduce producer slot-0
-   preallocation cost / `ensure_next_next` CAS, reconsider boundary handoff
-   cost. Keep `mpsc` `BLOCK_SHIFT` at 6.
+2. **mpsc perf**: Linux beats crossbeam on both 1p1c (~2.0x) and 2p1c
+   (~1.5x), while Windows 1p1c is still ~20–25% slower than crossbeam; verify
+   with more rounds. On Linux, before `old_block` removal current was ~9–27%
+   slower than origin on multi-threaded benches; after removal 1p1c is still
+   ~8.5% slower than origin, 2p1c ~12% slower (bulk benches not rerun).
+   Potential ideas: reduce producer slot-0 preallocation cost /
+   `ensure_next_next` CAS, reconsider boundary handoff cost, check
+   slot-ready/consumer overhead. Keep `mpsc` `BLOCK_SHIFT` at 6.
 3. **spmc**: public concurrent `Queue::pop` (`1p2c`) remains slower than origin
-   (~30.9 ms vs 22.1 ms); internal `may` scheduler uses `local_pop`/`bulk_pop`
-   and benefits. If further optimization is desired, focus on boundary handoff
-   / block-pointer transfer without reintroducing pointer ABA.
+   on both platforms (Linux 24.50 ms vs 19.46 ms, ~26%; Windows 30.9 ms vs
+   22.1 ms, ~40%), though still faster than crossbeam (Linux 39.6 ms). Internal
+   `may` scheduler uses `local_pop`/`bulk_pop` and benefits (Linux single/1p1c
+   faster than origin, bulk roughly tied). If further optimization is desired,
+   focus on boundary handoff / block-pointer transfer without reintroducing
+   pointer ABA.
 4. **32-bit soundness**: ring masking removed the deterministic switch-bit
    stall, but indices repeat every ~2^31 pushes on 32-bit. A thread stalled
    across a full cycle could still hit stale-snapshot ABA (theoretical, accepted
