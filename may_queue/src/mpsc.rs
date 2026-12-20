@@ -199,8 +199,6 @@ pub struct Queue<T> {
     // ----------------------------------------
     // use for pop
     head: Head<T>,
-    // used to delay the drop of the old block
-    old_block: AtomicPtr<BlockNode<T>>,
 
     /// Indicates that dropping a `Queue<T>` may drop values of type `T`.
     _marker: PhantomData<T>,
@@ -209,7 +207,7 @@ pub struct Queue<T> {
 unsafe impl<T: Send> Send for Queue<T> {}
 unsafe impl<T: Send> Sync for Queue<T> {}
 
-// the old_block prevent RefUnwindSafe
+// The atomic fields contain `UnsafeCell`; `T` is never exposed via `&self`.
 impl<T> std::panic::RefUnwindSafe for Queue<T> {}
 
 impl<T> Queue<T> {
@@ -226,7 +224,6 @@ impl<T> Queue<T> {
                 index: AtomicUsize::new(0).into(),
                 block: AtomicPtr::new(init_block).into(),
             },
-            old_block: AtomicPtr::new(ptr::null_mut()),
             _marker: PhantomData,
         }
     }
@@ -353,11 +350,9 @@ impl<T> Queue<T> {
             .store((pop_index + 1) & INDEX_MASK, Ordering::Relaxed);
 
         if id == BLOCK_MASK {
-            // we need to delay the drop of the block to let the push's `wait_next_block` return
-            self.swap_and_free_old_block(head_ptr);
-
             let next_block = head.wait_next_block();
             self.head.block.store(next_block, Ordering::Relaxed);
+            drop(unsafe { Box::from_raw(head_ptr) });
         }
 
         Some(data)
@@ -398,10 +393,9 @@ impl<T> Queue<T> {
 
         // free the old block node
         if new_index & BLOCK_MASK == 0 {
-            self.swap_and_free_old_block(head_ptr);
-
             let next_block = head.wait_next_block();
             self.head.block.store(next_block, Ordering::Relaxed);
+            drop(unsafe { Box::from_raw(head_ptr) });
         }
 
         value
@@ -440,23 +434,12 @@ impl<T> Queue<T> {
 
         // free the old block node
         if new_index & BLOCK_MASK == 0 {
-            self.swap_and_free_old_block(head_ptr);
-
             let next_block = head.wait_next_block();
             self.head.block.store(next_block, Ordering::Relaxed);
+            drop(unsafe { Box::from_raw(head_ptr) });
         }
 
         value
-    }
-
-    /// free the previously consumed block and keep `block` alive until the next call,
-    /// so that a concurrent push can still read its `next` pointer
-    #[inline]
-    fn swap_and_free_old_block(&self, block: *mut BlockNode<T>) {
-        let old = self.old_block.swap(block, Ordering::Relaxed);
-        if !old.is_null() {
-            drop(unsafe { Box::from_raw(old) });
-        }
     }
 
     /// get the size of queue
@@ -632,7 +615,6 @@ impl<T> Drop for Queue<T> {
         if !next_next.is_null() {
             let _unused_block = unsafe { Box::from_raw(next_next) };
         }
-        self.swap_and_free_old_block(ptr::null_mut());
     }
 }
 
