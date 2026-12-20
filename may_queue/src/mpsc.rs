@@ -136,13 +136,13 @@ impl<T> BlockNode<T> {
         (*data.value.get()).assume_init_ref()
     }
 
+    /// Return the next block. `push` installs `next` before publishing a
+    /// block's last slot ready, so a consumer at a block boundary always sees
+    /// a non-null pointer.
     #[inline]
-    fn wait_next_block(&self) -> *mut BlockNode<T> {
-        let mut next: *mut BlockNode<T> = self.next.load(Ordering::Acquire);
-        while next.is_null() {
-            std::hint::spin_loop();
-            next = self.next.load(Ordering::Acquire);
-        }
+    fn next_block(&self) -> *mut BlockNode<T> {
+        let next = self.next.load(Ordering::Acquire);
+        debug_assert!(!next.is_null());
         next
     }
 
@@ -350,7 +350,7 @@ impl<T> Queue<T> {
             .store((pop_index + 1) & INDEX_MASK, Ordering::Relaxed);
 
         if id == BLOCK_MASK {
-            let next_block = head.wait_next_block();
+            let next_block = head.next_block();
             self.head.block.store(next_block, Ordering::Relaxed);
             drop(unsafe { Box::from_raw(head_ptr) });
         }
@@ -393,7 +393,7 @@ impl<T> Queue<T> {
 
         // free the old block node
         if new_index & BLOCK_MASK == 0 {
-            let next_block = head.wait_next_block();
+            let next_block = head.next_block();
             self.head.block.store(next_block, Ordering::Relaxed);
             drop(unsafe { Box::from_raw(head_ptr) });
         }
@@ -434,7 +434,7 @@ impl<T> Queue<T> {
 
         // free the old block node
         if new_index & BLOCK_MASK == 0 {
-            let next_block = head.wait_next_block();
+            let next_block = head.next_block();
             self.head.block.store(next_block, Ordering::Relaxed);
             drop(unsafe { Box::from_raw(head_ptr) });
         }
