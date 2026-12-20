@@ -128,7 +128,9 @@ Trust the current code over those intermediate commits.
   single-consumer unsynchronized accesses. It is now `!Sync` (`PhantomData<Cell<()>>`),
   and split `Sender`/`Receiver` are `Send` but `!Sync` and not cloneable.
 - The unsafe `Queue::peek` was replaced by a safe `Receiver::peek` (borrow-tied
-  via `&mut self` so `pop(&self)` cannot alias it).
+  via `&mut self` so `pop(&self)` cannot alias it) and `Receiver::peek_with`,
+  which scopes the reference inside a closure while a `Cell<bool>` flag makes
+  reentrant `pop`/`bulk_pop`/`peek_with` panic.
 - `bulk_pop` did not handle `usize` index wrap without overflow/underflow; it
   now uses wrapping arithmetic and `bulk_range` with wrap tests.
 - Head position cache-padded, redundant release fence removed, `inner_cache`
@@ -284,10 +286,11 @@ itself uses `bulk_pop`/`local_pop`, not concurrent public `pop`.
   dereference.
 - `pop`/`bulk_pop` are `unsafe fn` requiring single-consumer use; `peek` was
   removed from `Queue` and is exposed safely as `Receiver::peek` (borrow tied
-  via `&mut self`, `Receiver` is `!Sync`). `len`/`is_empty` remain safe and
-  only read atomic indices; `len` is `wrap_distance(head, push_index)` and
-  `is_empty` uses equality. Split API: cloneable `Sender` (`Send + Sync` for
-  `T: Send`), `!Sync` `Receiver` (`pop`/`bulk_pop` take `&self`), `channel`.
+  via `&mut self`, `Receiver` is `!Sync`) and `Receiver::peek_with` (closure
+  scoped, guarded by a `Cell<bool>` reentrancy flag). `len`/`is_empty` remain
+  safe and only read atomic indices; `len` is `wrap_distance(head, push_index)`
+  and `is_empty` uses equality. Split API: cloneable `Sender` (`Send + Sync`
+  for `T: Send`), `!Sync` `Receiver` (`pop`/`bulk_pop` take `&self`), `channel`.
 - `bulk_pop`: `fast_bulk_pop` tries ready slots within the current block,
   masks `new_index`, and moves/frees block when `new_index & BLOCK_MASK == 0`;
   fallback combines `wrap_distance(pop_index, push_index)` capped at

@@ -508,11 +508,22 @@ impl<T> std::panic::RefUnwindSafe for Sender<T> {}
 /// ```
 pub struct Receiver<T> {
     queue: Arc<Queue<T>>,
-    _not_sync: PhantomData<Cell<()>>,
+    // `Cell<bool>` is `!Sync`, keeping `Receiver` `!Sync`, and records an
+    // active `peek_with` so reentrant pops cannot invalidate its reference.
+    peeking: Cell<bool>,
+}
+
+/// Clears the receiver's active-peek flag when `peek_with` returns or panics.
+struct PeekGuard<'a>(&'a Cell<bool>);
+
+impl Drop for PeekGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 // Matching `std::sync::mpsc`, `Debug` and unwind safety are unconditional; the
-// `Cell<()>` marker on `Receiver` only makes it `!Sync`.
+// `Cell<bool>` peeking flag on `Receiver` only makes it `!Sync`.
 impl<T> fmt::Debug for Receiver<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Receiver {{ .. }}")
@@ -541,7 +552,13 @@ impl<T> Sender<T> {
 
 impl<T> Receiver<T> {
     /// Pop a value from the queue.
+    ///
+    /// Panics if called while a [`Self::peek_with`] closure is running.
     pub fn pop(&self) -> Option<T> {
+        assert!(
+            !self.peeking.get(),
+            "pop cannot run while peek_with is active"
+        );
         // SAFETY: `Receiver` is `!Sync` and not cloneable, so `&self` cannot
         // be shared with another thread and no other consumer can run
         // concurrently.
@@ -553,7 +570,13 @@ impl<T> Receiver<T> {
     /// The returned `SmallVec` stores up to `BLOCK_SIZE` values inline, so
     /// calling this with a large `T` on a small stack can use
     /// `size_of::<T>() * BLOCK_SIZE` bytes of stack.
+    ///
+    /// Panics if called while a [`Self::peek_with`] closure is running.
     pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+        assert!(
+            !self.peeking.get(),
+            "bulk_pop cannot run while peek_with is active"
+        );
         // SAFETY: `Receiver` is `!Sync` and not cloneable, so `&self` cannot
         // be shared with another thread and no other consumer can run
         // concurrently.
@@ -582,6 +605,26 @@ impl<T> Receiver<T> {
         unsafe { self.queue.peek_unchecked() }
     }
 
+    /// Call `f` with a reference to the head value without popping it.
+    ///
+    /// Returns `None` if the queue is empty. The reference is only valid for
+    /// the duration of `f`, so no mutable receiver binding is needed; calling
+    /// `pop`, `bulk_pop`, or `peek_with` from inside `f` panics.
+    pub fn peek_with<F, R>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(&T) -> R,
+    {
+        if self.peeking.get() {
+            panic!("peek_with is not reentrant");
+        }
+        self.peeking.set(true);
+        let _guard = PeekGuard(&self.peeking);
+        // SAFETY: `Receiver` is `!Sync` and `peeking` stays set while `f`
+        // holds the reference, so pop/bulk_pop cannot run. The producer only
+        // writes tail slots and cannot free the head block.
+        unsafe { self.queue.peek_unchecked().map(f) }
+    }
+
     /// The number of elements in the queue, approximate under concurrency.
     pub fn len(&self) -> usize {
         self.queue.len()
@@ -604,7 +647,7 @@ impl<T> Queue<T> {
             },
             Receiver {
                 queue,
-                _not_sync: PhantomData,
+                peeking: Cell::new(false),
             },
         )
     }
@@ -715,6 +758,29 @@ mod tests {
         assert_eq!(rx.peek(), Some(&7));
         assert_eq!(rx.pop(), Some(7));
         assert_eq!(rx.peek(), None);
+    }
+
+    #[test]
+    fn receiver_peek_with() {
+        let (tx, rx) = channel::<String>();
+        assert_eq!(rx.peek_with(|v| v.len()), None);
+        tx.push("hello".to_string());
+        assert_eq!(rx.peek_with(|v| v.len()), Some(5));
+        assert_eq!(rx.peek_with(|v| v.clone()), Some("hello".to_string()));
+        assert_eq!(rx.pop(), Some("hello".to_string()));
+        assert!(rx.peek_with(|_| ()).is_none());
+
+        // Reentrant pop and closure panics panic/clean up without wedging the
+        // receiver.
+        tx.push("world".to_string());
+        let reentrant =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rx.peek_with(|_| rx.pop())));
+        assert!(reentrant.is_err());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rx.peek_with(|_| -> () { panic!("boom") })
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(rx.pop(), Some("world".to_string()));
     }
 
     #[test]
