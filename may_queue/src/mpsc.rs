@@ -14,10 +14,10 @@ use std::sync::Arc;
 
 /// Number of slots in each block.
 pub const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
-// block mask
-const BLOCK_MASK: usize = BLOCK_SIZE - 1;
-// block shift
-const BLOCK_SHIFT: usize = 6;
+/// Mask for the slot offset within a block.
+pub const BLOCK_MASK: usize = BLOCK_SIZE - 1;
+/// Log2 of [`BLOCK_SIZE`].
+pub const BLOCK_SHIFT: usize = 6;
 
 /// Top bit of the tail index, used while a producer moves the tail block
 /// pointer to the next block.
@@ -95,8 +95,7 @@ impl<T> BlockNode<T> {
             let data = self.data.get_unchecked(id);
             data.value.get().write(MaybeUninit::new(v));
 
-            std::sync::atomic::fence(Ordering::Release);
-            // mark the data ready
+            // mark the data ready; the release store publishes the value
             data.ready.store(1, Ordering::Release);
         }
     }
@@ -346,9 +345,11 @@ impl<T> Queue<T> {
             }
         };
 
+        // Release so concurrent `len` loads see this head position only after
+        // the matching tail index (and thus the popped slot) is visible.
         self.head
             .index
-            .store((pop_index + 1) & INDEX_MASK, Ordering::Relaxed);
+            .store((pop_index + 1) & INDEX_MASK, Ordering::Release);
 
         if id == BLOCK_MASK {
             let next_block = head.next_block();
@@ -390,7 +391,8 @@ impl<T> Queue<T> {
         }
 
         let new_index = (index + value.len()) & INDEX_MASK;
-        self.head.index.store(new_index, Ordering::Relaxed);
+        // Release pairs with `len`'s acquire load of the head index.
+        self.head.index.store(new_index, Ordering::Release);
 
         // free the old block node
         if new_index & BLOCK_MASK == 0 {
@@ -403,6 +405,13 @@ impl<T> Queue<T> {
     }
 
     /// pop from the queue, if it's empty return None, or else return `SmallVec<[T; BLOCK_SIZE]>`
+    ///
+    /// The returned `SmallVec` stores up to `BLOCK_SIZE` values inline, so
+    /// calling this with a large `T` on a small stack can use
+    /// `size_of::<T>() * BLOCK_SIZE` bytes of stack.
+    ///
+    /// If the head slot has not been published yet, this may spin until the
+    /// producer(s) that reserved the current block's slots publish them.
     ///
     /// # Safety
     ///
@@ -431,7 +440,8 @@ impl<T> Queue<T> {
         let value = head.copy_to_bulk(pop_index, len);
 
         let new_index = end;
-        self.head.index.store(new_index, Ordering::Relaxed);
+        // Release pairs with `len`'s acquire load of the head index.
+        self.head.index.store(new_index, Ordering::Release);
 
         // free the old block node
         if new_index & BLOCK_MASK == 0 {
@@ -443,7 +453,12 @@ impl<T> Queue<T> {
         value
     }
 
-    /// get the size of queue
+    /// Get an approximate number of elements in the queue.
+    ///
+    /// The head and tail indices are not snapshotted atomically, so under
+    /// concurrent access the returned value may overestimate the length
+    /// (e.g. include elements popped between the two loads), but it never
+    /// underflows.
     #[inline]
     pub fn len(&self) -> usize {
         let pop_index = self.head.index.load(Ordering::Acquire);
@@ -451,7 +466,7 @@ impl<T> Queue<T> {
         wrap_distance(pop_index, push_index)
     }
 
-    /// if the queue is empty
+    /// Check whether the queue is empty, approximately under concurrency.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -544,6 +559,8 @@ impl<T> Sender<T> {
     }
 
     /// The number of elements in the queue, approximate under concurrency.
+    ///
+    /// May overestimate the length but never underflows; see [`Queue::len`].
     pub fn len(&self) -> usize {
         self.queue.len()
     }
@@ -574,6 +591,9 @@ impl<T> Receiver<T> {
     /// The returned `SmallVec` stores up to `BLOCK_SIZE` values inline, so
     /// calling this with a large `T` on a small stack can use
     /// `size_of::<T>() * BLOCK_SIZE` bytes of stack.
+    ///
+    /// If the head slot has not been published yet, this may spin until the
+    /// producer(s) that reserved the current block's slots publish them.
     ///
     /// Panics if called while a [`Self::peek_with`] closure is running.
     pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
@@ -630,6 +650,8 @@ impl<T> Receiver<T> {
     }
 
     /// The number of elements in the queue, approximate under concurrency.
+    ///
+    /// May overestimate the length but never underflows; see [`Queue::len`].
     pub fn len(&self) -> usize {
         self.queue.len()
     }
@@ -670,7 +692,10 @@ impl<T> Default for Queue<T> {
 
 impl<T> Drop for Queue<T> {
     fn drop(&mut self) {
-        //  pop all the element to make sure the queue is empty
+        // Drain one item at a time. bulk_pop() returns
+        // SmallVec<[T; BLOCK_SIZE]>, which reserves BLOCK_SIZE payloads
+        // inline on the dropping stack - for a large T that alone can
+        // overflow a small coroutine stack. pop() moves one T at a time.
         while unsafe { self.pop() }.is_some() {}
         let head_index = self.head.index.load(Ordering::Acquire);
         let tail_index = self.tail.index.load(Ordering::Acquire) & INDEX_MASK;
@@ -694,6 +719,8 @@ impl<T> Drop for Queue<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize as StdAtomicUsize;
+    use std::sync::Arc;
     use std::thread;
 
     #[test]
@@ -793,6 +820,14 @@ mod tests {
         let reentrant =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rx.peek_with(|_| rx.pop())));
         assert!(reentrant.is_err());
+        let reentrant_bulk = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rx.peek_with(|_| rx.bulk_pop())
+        }));
+        assert!(reentrant_bulk.is_err());
+        let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rx.peek_with(|_| rx.peek_with(|_| ()))
+        }));
+        assert!(nested.is_err());
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             rx.peek_with(|_| -> () { panic!("boom") })
         }));
@@ -818,6 +853,118 @@ mod tests {
             (BLOCK_SIZE..total).collect::<Vec<_>>()
         );
         assert!(rx.bulk_pop().is_empty());
+    }
+
+    struct DropCounter(Arc<StdAtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn drop_drops_every_value_once() {
+        let sizes = [
+            0usize,
+            1,
+            BLOCK_SIZE - 1,
+            BLOCK_SIZE,
+            BLOCK_SIZE + 1,
+            BLOCK_SIZE * 2,
+            BLOCK_SIZE * 2 + 1,
+            BLOCK_SIZE * 2 + 5,
+        ];
+        for total in sizes {
+            let dropped = Arc::new(StdAtomicUsize::new(0));
+            let q = Queue::<DropCounter>::new();
+            for _ in 0..total {
+                q.push(DropCounter(dropped.clone()));
+            }
+            let keep = total / 2;
+            let mut kept = Vec::with_capacity(keep);
+            for _ in 0..keep {
+                // SAFETY: single consumer in this test
+                kept.push(unsafe { q.pop() }.unwrap());
+            }
+            assert_eq!(dropped.load(Ordering::SeqCst), 0);
+            drop(q);
+            assert_eq!(dropped.load(Ordering::SeqCst), total - keep);
+            drop(kept);
+            assert_eq!(dropped.load(Ordering::SeqCst), total);
+        }
+
+        // Same checks while the indices wrap at TAIL_SWITCH.
+        let dropped = Arc::new(StdAtomicUsize::new(0));
+        let q = Queue::<DropCounter>::new();
+        let wrap_start = TAIL_SWITCH - BLOCK_SIZE;
+        q.head.index.store(wrap_start, Ordering::Relaxed);
+        q.tail.index.store(wrap_start, Ordering::Relaxed);
+        let total = BLOCK_SIZE * 2 + 5;
+        for _ in 0..total {
+            q.push(DropCounter(dropped.clone()));
+        }
+        let keep = BLOCK_SIZE + 3;
+        let mut kept = Vec::with_capacity(keep);
+        for _ in 0..keep {
+            // SAFETY: single consumer in this test
+            kept.push(unsafe { q.pop() }.unwrap());
+        }
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        drop(q);
+        assert_eq!(dropped.load(Ordering::SeqCst), total - keep);
+        drop(kept);
+        assert_eq!(dropped.load(Ordering::SeqCst), total);
+    }
+
+    #[test]
+    fn len_never_exceeds_pushes() {
+        const PRODUCERS: usize = 4;
+        let per_producer = if cfg!(miri) { 50 } else { 2_000 };
+        let total = PRODUCERS * per_producer;
+
+        let (tx, rx) = channel::<usize>();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observer_tx = tx.clone();
+        let observer_stop = stop.clone();
+        let observer = thread::spawn(move || {
+            while !observer_stop.load(Ordering::Relaxed) {
+                let len = observer_tx.len();
+                assert!(len <= total, "len {len} exceeded total pushes {total}");
+                thread::yield_now();
+            }
+        });
+
+        let mut producers = Vec::new();
+        for p in 0..PRODUCERS {
+            let tx = tx.clone();
+            producers.push(thread::spawn(move || {
+                for i in 0..per_producer {
+                    tx.push(p * per_producer + i);
+                }
+            }));
+        }
+        drop(tx);
+
+        let mut sum = 0usize;
+        let mut count = 0usize;
+        while count < total {
+            if let Some(v) = rx.pop() {
+                count += 1;
+                sum += v;
+            } else {
+                thread::yield_now();
+            }
+        }
+        for producer in producers {
+            producer.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        observer.join().unwrap();
+
+        assert_eq!(sum, (0..total).sum::<usize>());
+        assert!(rx.is_empty());
+        assert_eq!(rx.len(), 0);
     }
 
     #[test]
