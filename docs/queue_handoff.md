@@ -354,11 +354,11 @@ intentionally changing public `BLOCK_SIZE`.
 
 ## Open items / next steps
 
-1. **Release/versioning** (not done yet): bump `may_queue` to `0.3.0`, update
-   root `Cargo.toml` constraint to `"0.3"`, convert `may_queue/CHANGES.md`
-   `Unreleased` to `0.3.0`, add a root `CHANGES.md` Unreleased entry for the
-   `may_queue` update/breaking `may::queue` API changes, and decide `may`
-   version (`0.4.0` recommended if re-exported breaking API counts; `0.3.54`
+1. **Release/versioning**: `may_queue` bumped to `0.3.0`, root `Cargo.toml`
+   constraint updated to `"0.3"`, `may_queue/CHANGES.md` `[Unreleased]`
+   promoted to `0.3.0`, root `CHANGES.md` Unreleased entry added, tagged
+   `may_queue_0.3.0`. Still decide `may` version when releasing `may`
+   (`0.4.0` recommended if re-exported breaking API counts; `0.3.54`
    otherwise). Note `may_queue/CHANGES.md` now uses Keep a Changelog format;
    root `CHANGES.md` was also converted (dates derived from git tags; tag
    `0.3.0` shows `2016-12-29` before `0.2.0`, an existing tag-date anomaly).

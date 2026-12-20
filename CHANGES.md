@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - simplify the internal io waiter types: remove the `OptionCell` wrapper, make every waiter's `done` consume `self`, and unify the connect `check_connected` interface across backends (internal cleanup, no API change)
 - store `EventSubscriber`'s event source as a thin pointer plus a type-erased subscribe function, removing the `transmute` lifetime erasure from the `yield_with` helpers (internal cleanup, no API change)
 - enable `#![deny(missing_docs)]` and document the remaining public API items (documentation only, no API change)
+- update `may_queue` to 0.3.0 with the queue redesign for ABA-free safety and split `Sender`/`Receiver` APIs; this includes breaking `may::queue` API changes (`mpsc::Queue::pop`/`bulk_pop` and `spmc::Queue::push` are now unsafe, `spsc::Queue` is `!Sync`, `spsc::Queue::peek` is replaced by `spsc::Receiver::peek`, and `mpsc::Queue::peek` is removed)
 
 ### Fixed
 

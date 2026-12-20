@@ -5,7 +5,10 @@ All notable changes to `may_queue` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-20
+
+Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
+`Sender`/`Receiver` APIs, and tightens queue safety and tests.
 
 ### Added
 
@@ -23,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Note that `spsc::Queue::len`/`is_empty` are approximate under concurrency, and warn about the inline `SmallVec` stack cost of `spsc::bulk_pop`
 - Make `may_queue::spsc::Queue` `!Sync` so safe code cannot run multiple producers or consumers, and implement `Send` for the split `Sender`/`Receiver` halves for any `T: Send`
 - Optimize the `mpsc` block-boundary handoff by separating the tail index and block hint onto different cache lines, publishing the last slot after releasing the switch, and preallocating the next-next block from the slot-0 producer (with a boundary fallback) so the last-slot producer normally performs no allocation
+- Free completed `mpsc` blocks immediately at block boundaries instead of delaying reclamation by one block through `old_block`; producers install `block.next` before publishing the last slot ready, so no producer can still access the old block
+- Replace the `mpsc` consumer's `wait_next_block` spin loop with a plain Acquire load and debug assertion (`next_block`), since `push` always installs `next` before a block's last slot becomes visible
 - Mark `mpsc::Queue::pop`/`bulk_pop` unsafe and document their single-consumer requirement; update internal callers to uphold and document it
 - Make `spmc::Queue::len` safe by reading the monotonic head/tail indices directly, and document that the result is approximate under concurrency
 - Mark `spmc::Queue::push` unsafe and document its single-producer requirement; `Local::push_back` remains the safe entry point
