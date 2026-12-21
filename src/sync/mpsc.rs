@@ -119,14 +119,14 @@ impl<T> InnerQueue<T> {
 
     #[inline]
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
-        match self.queue.pop() {
+        match unsafe { self.queue.pop() } {
             Some(data) => Ok(data),
             None => {
                 if likely(self.channels.load(Ordering::Acquire) > 0) {
                     Err(TryRecvError::Empty)
                 } else {
                     // there is no sender any more, should re-check
-                    self.queue.pop().ok_or(TryRecvError::Disconnected)
+                    unsafe { self.queue.pop() }.ok_or(TryRecvError::Disconnected)
                 }
             }
         }
@@ -155,7 +155,7 @@ impl<T> InnerQueue<T> {
     pub fn drop_port(&self) {
         self.port_dropped.store(true, Ordering::Release);
         // clear all the data
-        while self.queue.pop().is_some() {}
+        while unsafe { self.queue.pop() }.is_some() {}
     }
 }
 

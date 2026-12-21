@@ -481,12 +481,12 @@ impl Scheduler {
     #[inline]
     pub fn collect_global(&self, id: usize) {
         let global = unsafe { self.global_queues.get_unchecked(id) };
-        let mut v = global.bulk_pop();
+        let mut v = unsafe { global.bulk_pop() };
         while !v.is_empty() {
             for co in v {
                 self.local_push(id, co);
             }
-            v = global.bulk_pop();
+            v = unsafe { global.bulk_pop() };
         }
     }
 

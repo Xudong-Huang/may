@@ -301,7 +301,7 @@ impl<T> TimerThread<T> {
     pub fn run<F: Fn(T)>(&self, f: &F) {
         let current_thread = Arc::new(thread::current());
         loop {
-            while let Some(h) = self.remove_list.pop() {
+            while let Some(h) = unsafe { self.remove_list.pop() } {
                 h.remove();
             }
             // We must register the thread handle first or there will be no
