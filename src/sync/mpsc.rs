@@ -16,7 +16,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::marker::PhantomData;
 use std::panic::{RefUnwindSafe, UnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 // Re-exported so `may::sync::mpsc::*` mirrors `std::sync::mpsc::*` and code
 // can switch the path without changing the error types it names.
 pub use std::sync::mpsc::{RecvError, RecvTimeoutError, SendError, TryRecvError, TrySendError};
@@ -75,11 +75,16 @@ impl<T> InnerQueue<T> {
         self.queue.push(t);
         // pair with the fence in `recv`: if this take misses the
         // registration, the push must be visible to the receiver's re-check
-        std::sync::atomic::fence(Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        self.wake_waiter();
+        Ok(())
+    }
+
+    /// Wake the receiver if it is parked.
+    fn wake_waiter(&self) {
         if let Some(w) = self.to_wake.take() {
             w.unpark();
         }
-        Ok(())
     }
 
     pub fn recv(&self, dur: Option<Duration>) -> Result<T, TryRecvError> {
@@ -96,7 +101,7 @@ impl<T> InnerQueue<T> {
         // pair with the fences in `send`/`drop_chan`: the store must be
         // ordered before the re-check, or both sides can miss each other and
         // the receiver parks forever
-        std::sync::atomic::fence(Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         // re-check the queue
         match self.try_recv() {
             Err(TryRecvError::Empty) => {
@@ -105,30 +110,39 @@ impl<T> InnerQueue<T> {
                     // not unpark a waiter that already left
                     self.to_wake.clear();
                 }
+                // after come back try recv again
+                self.try_recv()
             }
             data => {
                 // no need to park, contention with send
                 self.to_wake.clear();
-                return data;
+                data
             }
         }
+    }
 
-        // after come back try recv again
-        self.try_recv()
+    /// Pop the next value from the queue.
+    ///
+    /// `Queue::pop` requires a single consumer. `InnerQueue` is private to
+    /// this module and only `Receiver` consumes: it is `!Sync` and not
+    /// cloneable, and `drop_port` runs only from its `Drop`, so no two pops
+    /// can run concurrently.
+    #[inline]
+    fn pop(&self) -> Option<T> {
+        // SAFETY: single-consumer invariant upheld by `Receiver`, see above.
+        unsafe { self.queue.pop() }
     }
 
     #[inline]
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
-        match unsafe { self.queue.pop() } {
-            Some(data) => Ok(data),
-            None => {
-                if likely(self.channels.load(Ordering::Acquire) > 0) {
-                    Err(TryRecvError::Empty)
-                } else {
-                    // there is no sender any more, should re-check
-                    unsafe { self.queue.pop() }.ok_or(TryRecvError::Disconnected)
-                }
-            }
+        if let Some(data) = self.pop() {
+            return Ok(data);
+        }
+        if likely(self.channels.load(Ordering::Acquire) > 0) {
+            Err(TryRecvError::Empty)
+        } else {
+            // there is no sender any more, should re-check
+            self.pop().ok_or(TryRecvError::Disconnected)
         }
     }
 
@@ -137,13 +151,14 @@ impl<T> InnerQueue<T> {
     }
 
     pub fn drop_chan(&self) {
-        let n = self.channels.fetch_sub(1, Ordering::AcqRel);
-        // pair with the fence in `recv`: the decrement to zero must be
-        // visible to the receiver's `channels` load when this take misses the
-        // registration, or a disconnect wakeup is lost
-        std::sync::atomic::fence(Ordering::SeqCst);
-        match n {
-            1 => self.to_wake.take().map(|w| w.unpark()).unwrap_or(()),
+        match self.channels.fetch_sub(1, Ordering::AcqRel) {
+            1 => {
+                // pair with the fence in `recv`: the decrement to zero must
+                // be visible to the receiver's `channels` load when this take
+                // misses the registration, or a disconnect wakeup is lost
+                fence(Ordering::SeqCst);
+                self.wake_waiter();
+            }
             n if n > 1 => {}
             // underflow: a `Sender` was dropped more times than it was
             // cloned, i.e. a bug in this module. panic rather than silently
@@ -155,7 +170,7 @@ impl<T> InnerQueue<T> {
     pub fn drop_port(&self) {
         self.port_dropped.store(true, Ordering::Release);
         // clear all the data
-        while unsafe { self.queue.pop() }.is_some() {}
+        while self.pop().is_some() {}
     }
 }
 
@@ -182,11 +197,10 @@ impl<T> Drop for InnerQueue<T> {
 pub struct Receiver<T> {
     inner: Arc<InnerQueue<T>>,
     // `Cell<()>` is `Send` but `!Sync`, which keeps `Receiver` `!Sync`. The
-    // marker is zero-sized and does not affect `Send` (see the impl below).
+    // marker is zero-sized and does not affect `Send`.
     _marker: PhantomData<Cell<()>>,
 }
 
-unsafe impl<T: Send> Send for Receiver<T> {}
 // The marker exists only to make `Receiver` `!Sync`; it does not make the
 // channel unwind-unsafe. Values are owned by the queue and only moved out,
 // so this matches `std::sync::mpsc::Receiver`.
@@ -222,7 +236,6 @@ pub struct Sender<T> {
     inner: Arc<InnerQueue<T>>,
 }
 
-unsafe impl<T: Send> Send for Sender<T> {}
 // std's `Sender<T>` is unwind-safe regardless of `T`.
 impl<T> UnwindSafe for Sender<T> {}
 impl<T> RefUnwindSafe for Sender<T> {}

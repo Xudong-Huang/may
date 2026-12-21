@@ -30,6 +30,9 @@ This release adds Windows Unix domain sockets and regular-file `CoIo` support, d
 - simplify the internal io waiter types: remove the `OptionCell` wrapper, make every waiter's `done` consume `self`, and unify the connect `check_connected` interface across backends (internal cleanup, no API change)
 - store `EventSubscriber`'s event source as a thin pointer plus a type-erased subscribe function, removing the `transmute` lifetime erasure from the `yield_with` helpers (internal cleanup, no API change)
 - enable `#![deny(missing_docs)]` and document the remaining public API items (documentation only, no API change)
+- update `may_queue` to 0.3.0 with the queue redesign for ABA-free safety and split `Sender`/`Receiver` APIs; this includes breaking `may::queue` API changes (`mpsc::Queue::pop`/`bulk_pop`, `spmc::Queue::push` and `spsc::Queue::peek`/`mpsc::Queue::peek` are now unsafe, `spsc::Queue` is `!Sync`, `spmc::Sender`/`Local` are `!Sync`, handle operations take `&self`, and `Receiver::peek`/`peek_with` provide safe peeking)
+- use the original packed-pointer `mpsc` tail algorithm in `may_queue` on 64-bit targets, keeping the index-based implementation on other targets (internal performance change; public API unchanged)
+- simplify the `mpsc` channel's internal queue access and waiter wakeup: centralize the single-consumer pop behind one helper, share a `wake_waiter` helper between `send` and `drop_chan`, and rely on auto-derived `Send` for `Sender`/`Receiver` (internal cleanup, no API change)
 
 ### Fixed
 
@@ -42,6 +45,7 @@ This release adds Windows Unix domain sockets and regular-file `CoIo` support, d
 - treat the generator's forced unwind of a dropped suspended coroutine as a coroutine cancellation, so the stack-local guards it drops do not poison the sync primitives (the existing `generator = "0.8.12"` requirement picks up the generator behavior automatically)
 - detect a coroutine stack overflow from the `StackErr` the coroutine ended with, so the process always exits with `stack overflow detected`; the stack usage sample alone missed overflows whose frames did not write the bottom of the stack, and the process kept running with an abandoned coroutine
 - update `generator` to 0.8.17 and detect stack overflows solely with `Generator::is_overflowed`, dropping the stack usage sample check, so a body that panics with `StackErr` is not mistaken for an overflow; stack usage is now only queried for the debug print, not on every coroutine completion; run the stack-overflow test on Windows as well
+- fix `may_queue`'s `AtomicOption` boxed fallback to store the boxed value behind an `AtomicPtr` instead of `AtomicCell<Option<Box<T>>>`, preserving pointer provenance for strict-provenance Miri while staying lock-free, and remove the `spmc::Local` drop assertion on a non-empty queue; also fix 32-bit overflow in `may_queue`'s nightly bench tests
 
 ## [0.3.53] - 2026-12-02
 
