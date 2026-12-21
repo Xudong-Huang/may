@@ -257,7 +257,13 @@ impl<T> Queue<T> {
                 head.map_addr(|a| a | HEAD_SWITCH)
             };
 
-            // commit the pop
+            // Even if ABA happens because a freed block's address is reused
+            // for a later block at the same slot id, the CAS is still safe:
+            // the packed word fully encodes the claimed (block address, slot
+            // id), so a successful CAS moves the head from that exact position
+            // to the next one and `block_ptr`/`id` still name the current head
+            // block and slot. Strict provenance tools (Miri) may still flag
+            // the recycled pointer; see the module docs.
             match self.head.ptr.compare_exchange_weak(
                 head,
                 new_head,
@@ -331,7 +337,13 @@ impl<T> Queue<T> {
                 head.map_addr(|a| a | HEAD_SWITCH)
             };
 
-            // commit the pop
+            // Even if ABA happens because a freed block's address is reused
+            // for a later block at the same slot id, the CAS is still safe:
+            // the packed word fully encodes the claimed (block address, slot
+            // id), so a successful CAS moves the head from that exact position
+            // to the next one and `block_ptr`/`id` still name the current head
+            // block and slot. Strict provenance tools (Miri) may still flag
+            // the recycled pointer; see the module docs.
             match self.head.ptr.compare_exchange_weak(
                 head,
                 new_head,
@@ -417,7 +429,13 @@ impl<T> Queue<T> {
                 pack(block, new_id)
             };
 
-            // only pop within a block
+            // Even if ABA happens because a freed block's address is reused
+            // for a later block at the same slot id, the CAS is still safe:
+            // the packed word fully encodes the claimed (block address, slot
+            // id), so a successful CAS moves the head from that exact position
+            // to the next one and `block_ptr`/`id` still name the current head
+            // block and slot. Strict provenance tools (Miri) may still flag
+            // the recycled pointer; see the module docs.
             match self.head.ptr.compare_exchange_weak(
                 head,
                 new_head,
