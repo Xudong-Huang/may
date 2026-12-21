@@ -197,8 +197,9 @@ impl<T> Head<T> {
 
 /// Multi-producer tail position. `ptr` is the packed `(block | id)` word with
 /// `TAIL_SWITCH` set while the last-slot producer moves to the next block.
-/// `block_start` mirrors the current tail block's start index so `push_index`
-/// can be computed without dereferencing a block snapshot.
+/// `block_start` tracks the current tail block's start index monotonically
+/// (updated with `fetch_max` at handoffs) so `push_index` can be computed
+/// without dereferencing a block snapshot.
 #[derive(Debug)]
 struct Tail<T> {
     ptr: AtomicPtr<BlockNode<T>>,
@@ -307,7 +308,13 @@ impl<T> Queue<T> {
                         // `block_start` before `ptr`, so a reader that sees
                         // this start must also see the new (id 0) tail and
                         // can never pair the new start with the old id 63.
-                        self.tail.block_start.store(next_start, Ordering::Release);
+                        // Use `fetch_max`: another producer can fill the new
+                        // tail block and publish the next start before this
+                        // delayed producer stores here, which must not regress
+                        // `block_start` to an older block.
+                        self.tail
+                            .block_start
+                            .fetch_max(next_start, Ordering::AcqRel);
                     }
                     return;
                 }
