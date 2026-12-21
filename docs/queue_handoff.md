@@ -41,6 +41,52 @@ Note: `may_queue/src/lib.rs` uses `#[cfg(all(nightly, test))]` for its
 `test_queue` helper module. Keep it as-is unless the test helper gating is
 intentionally revisited.
 
+## 2026-12-21 spmc update (`spmc_legacy`)
+
+`may_queue/src/spmc` is split into `spmc/mod.rs` (constants, split
+`Sender`/`Receiver`/`channel`, `Local`/`Steal`, shared stable tests and nightly
+benches) plus two backends selected by pointer width:
+
+- `spmc/legacy.rs` (`cfg(target_pointer_width = "64")`): the original 0.2.0
+  packed-pointer head algorithm. `Head` packs `(block | id)` into one atomic
+  word with bit 63 as the block-switch lock, and adds a separate `Head::start`
+  atomic tracking the current head block's start index. `start` is stored
+  (Release) before the packed head store at a block handoff, so `head_index`
+  (used by safe `len`/`is_empty`) never dereferences a block loaded from the
+  packed head: while the switch bit is set the slot offset is treated as 0
+  (the next pop position is the next block's start), and a reader that pairs
+  an older start with a newer head only underestimates the pop index. The
+  accepted provenance/head-ABA caveats and stale `tail_block`/`push_index`
+  10 ms sleep/hang caveats of the original algorithm remain (see "Findings"
+  and "Rejected approaches"). `Queue::push` remains `unsafe` (single
+  producer); `pop`/`bulk_pop` remain safe multi-consumer methods.
+- `spmc/ring.rs` (`cfg(not(target_pointer_width = "64"))`): the ring-index +
+  block-hint algorithm described below, unchanged. Its wrap-specific test
+  (`index_wrap`) now lives under `spmc::ring::tests` and only compiles on
+  non-64-bit targets.
+
+Shared stable tests add `len_never_exceeds_pushes` (concurrent safe
+`len`/`is_empty` observer while a producer pushes and a consumer pops).
+
+Measured `cargo +nightly bench -p may_queue -- spmc::test` (single round;
+Windows i7-12700H; crossbeam rows are the same-binary controls):
+
+| Bench | Legacy (current) | Crossbeam |
+|---|---:|---:|
+| `single_thread_test` | 11.70 ns | — |
+| `multi_1p1c_test` | 14.65 ms | 31.29 ms |
+| `multi_1p2c_test` | 23.75 ms | 56.91 ms |
+| `bulk_1p2c_test` | 18.13 ms | — |
+
+These are close to the original 0.2.0 Windows rows above (10.3 ns / 13.8 ms /
+22.1 ms / 18.4 ms); the extra `Head::start` store happens only at block
+handoffs. WSL2 (i7-12700H, 20 logical CPUs) is much noisier: legacy measured
+13.8-14.7 ns single, 26.2-26.6 ms 1p1c (crossbeam 24.4-24.9 ms), 25.6-26.3 ms
+1p2c (crossbeam 46.3-47.8 ms), and 12.2-13.5 ms bulk; the same WSL2 run of
+the ring backend measured 12.6 ns / 25.4 ms / 28.6 ms / 11.4 ms. Root
+`cargo +nightly bench --bench lib` smoke benches were noisy and roughly tied
+between the two backends in alternating runs.
+
 Goal: keep `may_queue` queues sound (Miri-clean, no ABA/UAF) while being faster
 than `crossbeam_queue::SegQueue` for the uses `may` makes of them.
 
