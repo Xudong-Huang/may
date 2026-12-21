@@ -257,7 +257,6 @@ impl ShardState {
         // instead swallow the wakeup for a push that races with it and leave
         // the entry stranded.
         self.free_ev_armed.swap(false, Ordering::AcqRel);
-        // SAFETY: only the thread that owns this shard drains `free_ev`.
-        while !unsafe { self.free_ev.bulk_pop() }.is_empty() {}
+        while !self.free_ev.bulk_pop().is_empty() {}
     }
 }

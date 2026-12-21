@@ -26,12 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - simplify the internal io waiter types: remove the `OptionCell` wrapper, make every waiter's `done` consume `self`, and unify the connect `check_connected` interface across backends (internal cleanup, no API change)
 - store `EventSubscriber`'s event source as a thin pointer plus a type-erased subscribe function, removing the `transmute` lifetime erasure from the `yield_with` helpers (internal cleanup, no API change)
 - enable `#![deny(missing_docs)]` and document the remaining public API items (documentation only, no API change)
-- update `may_queue` to 0.3.0 with the queue redesign for ABA-free safety and split `Sender`/`Receiver` APIs; this includes breaking `may::queue` API changes (`mpsc::Queue::pop`/`bulk_pop`, `spmc::Queue::push` and `spsc::Queue::peek`/`mpsc::Queue::peek` are now unsafe, `spsc::Queue` is `!Sync`, `spmc::Sender`/`Local` are `!Sync`, handle operations take `&self`, and `Receiver::peek`/`peek_with` provide safe peeking)
-- use the original packed-pointer `mpsc` tail algorithm in `may_queue` on 64-bit targets, keeping the index-based implementation on other targets (internal performance change; public API unchanged)
 
 ### Fixed
 
-- fix `may_queue`'s `AtomicOption` boxed fallback to store the boxed value behind an `AtomicPtr` instead of `AtomicCell<Option<Box<T>>>`, preserving pointer provenance for strict-provenance Miri while staying lock-free, and remove the `spmc::Local` drop assertion on a non-empty queue; also fix 32-bit overflow in `may_queue`'s nightly bench tests
 - fix a Windows io busy loop when an IOCP completion resumes the coroutine before `subscribe` returns: waiters are no longer moved out of their stack slot in `done` and drop their `DelayDrop` guard first, so the concurrent guard drop is observed instead of spinning in `yield_now`; add a deterministic regression test for the concurrent-resume race
 - apply the same waiter-race fix to the Linux `io_uring` adapters (keep waiters in place across `done` and drop `DelayDrop` first), covering cross-shard submissions from the plain-thread/proxy and timer-thread paths; add a matching concurrent-resume regression test
 - treat the generator's forced unwind of a dropped suspended coroutine as a coroutine cancellation, so the stack-local guards it drops do not poison the sync primitives (the existing `generator = "0.8.12"` requirement picks up the generator behavior automatically)

@@ -119,17 +119,14 @@ impl<T> InnerQueue<T> {
 
     #[inline]
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
-        // SAFETY: `Receiver` is `!Sync`, so only one thread can be inside
-        // `try_recv`/`recv` at a time.
-        match unsafe { self.queue.pop() } {
+        match self.queue.pop() {
             Some(data) => Ok(data),
             None => {
                 if likely(self.channels.load(Ordering::Acquire) > 0) {
                     Err(TryRecvError::Empty)
                 } else {
                     // there is no sender any more, should re-check
-                    // SAFETY: same single-consumer guarantee as above.
-                    unsafe { self.queue.pop() }.ok_or(TryRecvError::Disconnected)
+                    self.queue.pop().ok_or(TryRecvError::Disconnected)
                 }
             }
         }
@@ -158,8 +155,7 @@ impl<T> InnerQueue<T> {
     pub fn drop_port(&self) {
         self.port_dropped.store(true, Ordering::Release);
         // clear all the data
-        // SAFETY: this runs on the unique `Receiver` (which is `!Sync`).
-        while unsafe { self.queue.pop() }.is_some() {}
+        while self.queue.pop().is_some() {}
     }
 }
 
