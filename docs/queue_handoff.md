@@ -17,12 +17,13 @@ two backends selected by pointer width:
   publishes the current tail block's start index (stored after the tail
   pointer store at a block handoff), so `push_index` — and therefore safe
   `len`/`is_empty`/`peek` from any thread — never dereferences a stale
-  packed-tail block snapshot. `block_start` is updated with `fetch_max` after
-  the tail pointer store so a producer delayed at a boundary handoff cannot
-  regress it to an older block start after another producer has already
-  filled the new block and published the following start. The accepted
-  provenance/tail-ABA caveats of the original algorithm remain (see the
-  "Findings" and "Rejected approaches" sections below).
+  packed-tail block snapshot. `block_start` is published with a plain store
+  before the tail pointer store while the switch bit still blocks other
+  producers, so a producer delayed at a handoff cannot regress it; while the
+  switch bit is set, `push_index` treats the slot offset as 0 (the next push
+  position is the next block's start). The accepted provenance/tail-ABA
+  caveats of the original algorithm remain (see the "Findings" and "Rejected
+  approaches" sections below).
 - `mpsc/ring.rs` (`cfg(not(target_pointer_width = "64"))`): the ring-index +
   block-hint algorithm described below, unchanged. Its wrap-specific tests
   (`index_wrap`, `drop_drops_every_value_once_across_wrap`) now live under

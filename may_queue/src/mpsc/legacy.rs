@@ -197,8 +197,8 @@ impl<T> Head<T> {
 
 /// Multi-producer tail position. `ptr` is the packed `(block | id)` word with
 /// `TAIL_SWITCH` set while the last-slot producer moves to the next block.
-/// `block_start` tracks the current tail block's start index monotonically
-/// (updated with `fetch_max` at handoffs) so `push_index` can be computed
+/// `block_start` tracks the current tail block's start index and is updated
+/// while the switch blocks other producers, so `push_index` can be computed
 /// without dereferencing a block snapshot.
 #[derive(Debug)]
 struct Tail<T> {
@@ -303,18 +303,14 @@ impl<T> Queue<T> {
                         unsafe { &*next_block }
                             .next
                             .store(new_block, Ordering::Release);
+                        // Publish the new block start while the switch bit is
+                        // still set: other producers spin on the switch, so no
+                        // one can fill `next_block` and publish a newer start
+                        // until the pointer store below releases them. This
+                        // keeps `block_start` monotonic with a plain store
+                        // instead of an RMW on the hot tail cache line.
+                        self.tail.block_start.store(next_start, Ordering::Release);
                         self.tail.ptr.store(next_block, Ordering::Release);
-                        // Publish after the pointer store: readers load
-                        // `block_start` before `ptr`, so a reader that sees
-                        // this start must also see the new (id 0) tail and
-                        // can never pair the new start with the old id 63.
-                        // Use `fetch_max`: another producer can fill the new
-                        // tail block and publish the next start before this
-                        // delayed producer stores here, which must not regress
-                        // `block_start` to an older block.
-                        self.tail
-                            .block_start
-                            .fetch_max(next_start, Ordering::AcqRel);
                     }
                     return;
                 }
@@ -330,7 +326,16 @@ impl<T> Queue<T> {
     fn push_index(&self) -> usize {
         let block_start = self.tail.block_start.load(Ordering::Acquire);
         let tail = self.tail.ptr.load(Ordering::Acquire);
-        block_start + (tail.addr() & BLOCK_MASK)
+        let addr = tail.addr();
+        // While the switch bit is set the last slot has been claimed and the
+        // next push position is the next block's start, which is already in
+        // `block_start` (an older `block_start` snapshot just underestimates).
+        let id = if addr & TAIL_SWITCH != 0 {
+            0
+        } else {
+            addr & BLOCK_MASK
+        };
+        block_start + id
     }
 
     /// pop from the queue, if it's empty return None
