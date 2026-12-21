@@ -17,9 +17,11 @@ struct Node<T> {
     value: AtomicOption<T>,
     refs: AtomicUsize,
 }
-// linked bit is MSB, ref count is 2 for handle and list
-const REF_INIT: usize = 0x1000_0002;
-const REF_COUNT_MASK: usize = 0x0FFF_FFFF;
+// bit 28 is the linked bit; the low 28 bits hold the ref count, initially 2
+// for the handle and the list
+const LINK_BIT: usize = 0x1000_0000;
+const REF_COUNT_MASK: usize = LINK_BIT - 1;
+const REF_INIT: usize = LINK_BIT | 2;
 
 impl<T> Node<T> {
     fn new(v: Option<T>) -> *mut Node<T> {
@@ -37,7 +39,7 @@ impl<T> Node<T> {
     /// true if the value was not taken out permanently yet
     #[inline]
     fn is_linked(&self) -> bool {
-        self.refs.load(Ordering::Acquire) & !REF_COUNT_MASK != 0
+        self.refs.load(Ordering::Acquire) & LINK_BIT != 0
     }
 
     /// Takes the value out of the node.

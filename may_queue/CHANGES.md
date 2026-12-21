@@ -5,6 +5,19 @@ All notable changes to `may_queue` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Clarify the `mpsc` module and backend docs on the 64-bit packed-pointer provenance/ABA caveat and the non-64-bit theoretical index-wrap ABA window
+- Fix the `mpsc_list_v1` reference/link-bit comment and name the link-bit and reference-count mask constants explicitly
+
+### Fixed
+
+- Use an `AtomicPtr` for `AtomicOption`'s boxed fallback instead of `AtomicCell<Option<Box<T>>>`, preserving pointer provenance so the concurrent hand-off passes under strict-provenance Miri while remaining lock-free, and drop any boxed value in `AtomicOption::drop`
+- Make dropping a non-empty `spmc::Local` panic without popping and dropping one queued entry first
+- Accumulate popped values in `u64` in the `mpsc`/`spmc` nightly bench tests so they do not overflow `usize` on 32-bit targets
+
 ## [0.3.0] - 2026-12-21
 
 Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split

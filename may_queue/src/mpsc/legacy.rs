@@ -208,8 +208,9 @@ struct Tail<T> {
 
 /// An unbounded multi-producer, single-consumer queue.
 ///
-/// On 64-bit targets this uses the original packed-pointer tail algorithm
-/// (see the backend source for the accepted provenance/ABA caveats).
+/// On 64-bit targets this uses the original packed-pointer tail algorithm;
+/// see the [`mpsc`](super) module documentation for the accepted
+/// provenance/ABA caveats.
 #[derive(Debug)]
 pub struct Queue<T> {
     // -----------------------------------------

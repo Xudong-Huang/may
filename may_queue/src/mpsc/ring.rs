@@ -189,7 +189,11 @@ struct Tail<T> {
     block: CachePadded<AtomicPtr<BlockNode<T>>>,
 }
 
-/// mpsc unbounded queue
+/// An unbounded multi-producer, single-consumer queue.
+///
+/// On non-64-bit targets this uses the ring-index plus block-hint algorithm;
+/// see the [`mpsc`](super) module documentation for the theoretical
+/// index-wrap ABA caveat.
 #[derive(Debug)]
 pub struct Queue<T> {
     // -----------------------------------------

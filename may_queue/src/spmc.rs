@@ -543,7 +543,8 @@ pub fn local<T: 'static>() -> (Steal<T>, Local<T>) {
 /// so the handle is `!Sync` and cannot be shared between threads.
 ///
 /// Dropping a `Local` asserts that the queue is empty and panics if entries
-/// remain, unless the thread is already unwinding.
+/// remain, unless the thread is already unwinding. The check does not pop or
+/// drop queued entries.
 ///
 /// ```compile_fail,E0277
 /// fn assert_sync<T: Sync>() {}
@@ -643,7 +644,7 @@ impl<T> Clone for Steal<T> {
 impl<T> Drop for Local<T> {
     fn drop(&mut self) {
         if !std::thread::panicking() {
-            assert!(self.pop().is_none(), "queue not empty");
+            assert!(!self.has_tasks(), "queue not empty");
         }
     }
 }
@@ -803,6 +804,29 @@ mod tests {
         let (steal, local) = local::<*mut ()>();
         assert_eq!(format!("{local:?}"), "Local { .. }");
         assert_eq!(format!("{steal:?}"), "Steal { .. }");
+    }
+
+    #[test]
+    fn local_drop_panics_without_pop() {
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (steal, local) = super::local::<Counted>();
+        local.push_back(Counted(dropped.clone()));
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(local)));
+        assert!(res.is_err());
+        // Dropping the non-empty Local must panic without popping an item.
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        assert!(steal.has_tasks());
+
+        drop(steal);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -966,6 +990,7 @@ mod test {
     use self::test::Bencher;
     use super::*;
 
+    use std::sync::atomic::AtomicU64;
     use std::thread;
 
     use crate::test_queue::ScBlockPop;
@@ -1049,21 +1074,24 @@ mod test {
                 unsafe { q.push(i) };
             }
 
-            let sum = AtomicUsize::new(0);
+            let sum = AtomicU64::new(0);
             let threads = 20;
             thread::scope(|s| {
                 (0..threads).for_each(|_| {
                     s.spawn(|| {
-                        let mut total = 0;
+                        let mut total = 0u64;
                         for _i in 0..total_work / threads {
-                            total += q.block_pop();
+                            total += q.block_pop() as u64;
                         }
                         sum.fetch_add(total, Ordering::Relaxed);
                     });
                 });
             });
             assert!(q.is_empty());
-            assert_eq!(sum.load(Ordering::Relaxed), (0..total_work).sum());
+            assert_eq!(
+                sum.load(Ordering::Relaxed),
+                (0..total_work as u64).sum::<u64>()
+            );
         });
     }
 
@@ -1078,21 +1106,24 @@ mod test {
                 q.push(i);
             }
 
-            let sum = AtomicUsize::new(0);
+            let sum = AtomicU64::new(0);
             let threads = 20;
             thread::scope(|s| {
                 (0..threads).for_each(|_| {
                     s.spawn(|| {
-                        let mut total = 0;
+                        let mut total = 0u64;
                         for _i in 0..total_work / threads {
-                            total += q.block_pop();
+                            total += q.block_pop() as u64;
                         }
                         sum.fetch_add(total, Ordering::Relaxed);
                     });
                 });
             });
             assert!(q.is_empty());
-            assert_eq!(sum.load(Ordering::Relaxed), (0..total_work).sum());
+            assert_eq!(
+                sum.load(Ordering::Relaxed),
+                (0..total_work as u64).sum::<u64>()
+            );
         });
     }
 

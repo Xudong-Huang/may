@@ -3,10 +3,18 @@
 //! Two backends are selected by pointer width:
 //!
 //! * 64-bit targets use the original packed-pointer tail algorithm
-//!   (`legacy`), the fastest measured implementation; its provenance and ABA
-//!   caveats are documented in the backend source.
+//!   (`legacy`), the fastest measured implementation. The tail packs a block
+//!   pointer and slot id into one atomic word; a stalled producer can observe
+//!   pointer ABA if a freed block address is reused at the same slot id.
+//!   Hardware behaves correctly because the packed word encodes the full
+//!   position, while strict-provenance tools such as Miri may report the
+//!   recycled pointer. `len`/`is_empty`/`peek` use a separate block-start
+//!   atomic and never dereference a block loaded from the packed tail.
 //! * Other targets use the ring-index plus block-hint algorithm (`ring`),
-//!   which only needs `usize` atomics and avoids pointer packing.
+//!   which only needs `usize` atomics and avoids pointer packing. Its index
+//!   wraps every ~2^31 pushes on 32-bit; a thread stalled across a full cycle
+//!   could revisit a block pointer, the same theoretical ABA window crossbeam
+//!   accepts on its `usize` fallback.
 
 #[cfg(target_pointer_width = "64")]
 mod legacy;
@@ -577,7 +585,7 @@ mod test {
             let total_work: usize = if cfg!(miri) { 200 } else { 1_000_000 };
             // create worker threads that generate mono increasing index
             // in other thread the value should be still 100
-            let mut total = 0;
+            let mut total = 0u64;
 
             thread::scope(|s| {
                 let threads = 20;
@@ -593,12 +601,12 @@ mod test {
                 }
                 s.spawn(|| {
                     for _ in 0..total_work {
-                        total += q.block_pop();
+                        total += q.block_pop() as u64;
                     }
                 });
             });
             assert!(q.is_empty());
-            assert_eq!(total, (0..total_work).sum::<usize>());
+            assert_eq!(total, (0..total_work as u64).sum::<u64>());
         });
     }
 
@@ -609,7 +617,7 @@ mod test {
             let total_work: usize = if cfg!(miri) { 200 } else { 1_000_000 };
             // create worker threads that generate mono increasing index
             // in other thread the value should be still 100
-            let mut total = 0;
+            let mut total = 0u64;
 
             thread::scope(|s| {
                 let threads = 20;
@@ -625,12 +633,12 @@ mod test {
                 }
                 s.spawn(|| {
                     for _i in 0..total_work {
-                        total += q.block_pop();
+                        total += q.block_pop() as u64;
                     }
                 });
             });
             assert!(q.is_empty());
-            assert_eq!(total, (0..total_work).sum::<usize>());
+            assert_eq!(total, (0..total_work as u64).sum::<u64>());
         });
     }
 
@@ -667,7 +675,7 @@ mod test {
             let total_work: usize = if cfg!(miri) { 200 } else { 1_000_000 };
             // create worker threads that generate mono increasing index
             // in other thread the value should be still 100
-            let mut total = 0;
+            let mut total = 0u64;
 
             thread::scope(|s| {
                 let threads = 20;
@@ -688,13 +696,13 @@ mod test {
                         let v = unsafe { q.bulk_pop() };
                         size += v.len();
                         for data in v {
-                            total += data;
+                            total += data as u64;
                         }
                     }
                 });
             });
             assert!(q.is_empty());
-            assert_eq!(total, (0..total_work).sum::<usize>());
+            assert_eq!(total, (0..total_work as u64).sum::<u64>());
         });
     }
 }

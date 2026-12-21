@@ -1,31 +1,30 @@
 use crossbeam_utils::atomic::AtomicCell;
-
-// the boxed fallback must itself be lock-free, otherwise it would serialize
-// through `AtomicCell`'s process-wide sharded lock just like the inline path
-const _: () = assert!(AtomicCell::<Option<Box<()>>>::is_lock_free());
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// A minimal atomic `Option<T>`.
 ///
 /// Used by `may`'s synchronization primitives as a single-slot hand-off, and
 /// by the mpsc list as the node value slot. When `Option<T>` fits
 /// `AtomicCell`'s atomic path the value is stored inline and the cell is
-/// lock-free. Otherwise the value is boxed, so the cell stores a pointer and
+/// lock-free. Otherwise the value is boxed behind an `AtomicPtr`, so the slot
 /// is still lock-free instead of falling back to `AtomicCell`'s process-wide
-/// sharded lock. The boxed path pays one allocation per stored value; it is
-/// only reached by the instantiations whose value is too big for an atomic
+/// sharded lock, and the pointer keeps its provenance instead of being
+/// transmuted through an integer atomic (which strict-provenance tools such
+/// as Miri reject). The boxed path pays one allocation per stored value; it
+/// is only reached by the instantiations whose value is too big for an atomic
 /// word (coroutine result packets, panic payloads and oversized queue values).
 ///
-/// The operations carry the backing `AtomicCell`'s orderings: `store` is a
-/// release store and `swap`/`take` are acq-rel read-modify-writes. They are
-/// not sequentially consistent, so a two-sided handshake that must not let
-/// each side miss the other (the io `wait`/`io_flag` handshake, for example)
-/// pairs its operations with a `fence(SeqCst)` on both sides.
+/// The operations carry the backing atomics' orderings: `store` is a release
+/// store and `swap`/`take` are acq-rel read-modify-writes. They are not
+/// sequentially consistent, so a two-sided handshake that must not let each
+/// side miss the other (the io `wait`/`io_flag` handshake, for example) pairs
+/// its operations with a `fence(SeqCst)` on both sides.
 pub struct AtomicOption<T> {
     /// The inline, lock-free slot used when `Option<T>` fits an atomic word.
     cell: AtomicCell<Option<T>>,
-    /// The pointer-sized fallback used otherwise; `Option<Box<T>>` is always
-    /// lock-free.
-    boxed: AtomicCell<Option<Box<T>>>,
+    /// The pointer-sized fallback used otherwise.
+    boxed: AtomicPtr<T>,
 }
 
 impl<T> AtomicOption<T> {
@@ -38,7 +37,7 @@ impl<T> AtomicOption<T> {
     pub const fn none() -> AtomicOption<T> {
         AtomicOption {
             cell: AtomicCell::new(None),
-            boxed: AtomicCell::new(None),
+            boxed: AtomicPtr::new(ptr::null_mut()),
         }
     }
 
@@ -57,7 +56,11 @@ impl<T> AtomicOption<T> {
         if Self::DIRECT_ATOMIC {
             self.cell.store(Some(t));
         } else {
-            self.boxed.store(Some(Box::new(t)));
+            let new = Box::into_raw(Box::new(t));
+            let old = self.boxed.swap(new, Ordering::AcqRel);
+            if !old.is_null() {
+                drop(unsafe { Box::from_raw(old) });
+            }
         }
     }
 
@@ -67,7 +70,12 @@ impl<T> AtomicOption<T> {
         if Self::DIRECT_ATOMIC {
             self.cell.take()
         } else {
-            self.boxed.take().map(|boxed| *boxed)
+            let old = self.boxed.swap(ptr::null_mut(), Ordering::AcqRel);
+            if old.is_null() {
+                None
+            } else {
+                Some(unsafe { *Box::from_raw(old) })
+            }
         }
     }
 
@@ -77,7 +85,13 @@ impl<T> AtomicOption<T> {
         if Self::DIRECT_ATOMIC {
             self.cell.swap(Some(t))
         } else {
-            self.boxed.swap(Some(Box::new(t))).map(|boxed| *boxed)
+            let new = Box::into_raw(Box::new(t));
+            let old = self.boxed.swap(new, Ordering::AcqRel);
+            if old.is_null() {
+                None
+            } else {
+                Some(unsafe { *Box::from_raw(old) })
+            }
         }
     }
 
@@ -87,7 +101,19 @@ impl<T> AtomicOption<T> {
         if Self::DIRECT_ATOMIC {
             self.cell.store(None);
         } else {
-            self.boxed.store(None);
+            let old = self.boxed.swap(ptr::null_mut(), Ordering::AcqRel);
+            if !old.is_null() {
+                drop(unsafe { Box::from_raw(old) });
+            }
+        }
+    }
+}
+
+impl<T> Drop for AtomicOption<T> {
+    fn drop(&mut self) {
+        let old = *self.boxed.get_mut();
+        if !old.is_null() {
+            drop(unsafe { Box::from_raw(old) });
         }
     }
 }
@@ -155,6 +181,33 @@ mod tests {
         fn drop(&mut self) {
             self.drops.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn boxed_drop_releases_value() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let slot = AtomicOption::some(Tracked {
+            tag: 1,
+            drops: drops.clone(),
+            _pad: 0,
+        });
+        drop(slot);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+        let slot = AtomicOption::none();
+        slot.store(Tracked {
+            tag: 2,
+            drops: drops.clone(),
+            _pad: 0,
+        });
+        slot.store(Tracked {
+            tag: 3,
+            drops: drops.clone(),
+            _pad: 0,
+        });
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        drop(slot);
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
     }
 
     // concurrent swaps must hand every value to exactly one taker and drop

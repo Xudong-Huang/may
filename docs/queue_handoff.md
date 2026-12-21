@@ -464,10 +464,12 @@ intentionally changing public `BLOCK_SIZE`.
    and documented in `TAIL_SWITCH`/`HEAD_SWITCH`). If strict soundness is
    required, revisit 64-bit `Index`/`AtomicIndex` (`AtomicU64` where
    available) or `portable-atomic`; see rejected approaches.
-5. **Full Miri**: `cargo +nightly miri test -p may_queue` still fails on the
-   pre-existing `atomic_option::tests::boxed_concurrent_hand_off` Miri issue
-   (unrelated). Targeted mpsc/spmc wrap and stress tests pass (see
-   commands below).
+5. **Full Miri**: the boxed `AtomicOption` fallback now stores the boxed value
+   behind an `AtomicPtr`, preserving pointer provenance, so the pre-existing
+   `atomic_option::tests::boxed_concurrent_hand_off` Miri failure is fixed;
+   `cargo +nightly miri test -p may_queue --lib` and
+   `cargo +nightly miri test -p may_queue --test block_alloc_stack` pass.
+   Targeted mpsc/spmc wrap and stress tests also pass (see commands below).
 6. **`mpsc_list_v1.rs`** remains untouched and was not reviewed for
    ABA/reclamation issues in this pass; `mpsc_list.rs` was removed.
 7. **Minor docs**: `mpsc::Queue::len` doc could note approximate under
