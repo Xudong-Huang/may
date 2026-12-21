@@ -42,10 +42,11 @@ Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 - Remove the unused `spmc::Local::is_stealable` method, which duplicated `Local::has_tasks`, and rename `spmc::Steal::is_empty` to `has_tasks` for consistency
 - Enable `#![deny(missing_docs)]` and document the crate, modules, block-size constants, and `mpsc_list_v1::Entry`
 - Remove the redundant release fence from `mpsc` slot publication; the `Release` store on the ready flag already publishes the slot value
-- Document `mpsc` `len`/`is_empty` approximate semantics, `bulk_pop` stack and producer-wait behavior, and the item-wise `Drop` drain rationale; also document `spmc` `bulk_pop`/`Steal::steal_into` inline `SmallVec` stack cost, approximate `len`/`has_tasks` semantics, clarify `steal_into` batch/ordering and same-queue no-op semantics, document `Local`'s drop panic contract, and note why `spmc` receivers have no peek APIs
+- Document `mpsc` `len`/`is_empty` approximate semantics, `bulk_pop` stack and producer-wait behavior, and the item-wise `Drop` drain rationale; also document `spmc` `bulk_pop`/`Steal::steal_into` inline `SmallVec` stack cost, approximate `len`/`has_tasks` semantics, clarify `steal_into` batch/ordering and same-queue no-op semantics, document that dropping `Local` leaves remaining entries in the shared queue, and note why `spmc` receivers have no peek APIs
 - Share the reservation and block-handoff loop between `spmc::Queue::pop` and `local_pop`
 - Clarify the `mpsc` module and backend docs on the 64-bit packed-pointer provenance/ABA caveat and the non-64-bit theoretical index-wrap ABA window
 - Fix the `mpsc_list_v1` reference/link-bit comment and name the link-bit and reference-count mask constants explicitly
+- Remove the `spmc::Local` drop assertion on a non-empty queue; dropping a `Local` no longer pops, drops, or panics on remaining entries, which stay in the shared queue for `Steal` or `Queue::drop`
 
 ### Removed
 
@@ -63,5 +64,4 @@ Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 - Store the `spmc` tail as a monotonic index atomic plus a producer-only block pointer, removing the torn `tail.index`/`tail.block` snapshots and the 10ms post-CAS sleep loops in `pop`/`bulk_pop`
 - Use `Release` stores for `mpsc` head-index updates so concurrent `len`/`is_empty` loads cannot observe a stale tail index and wrap
 - Use an `AtomicPtr` for `AtomicOption`'s boxed fallback instead of `AtomicCell<Option<Box<T>>>`, preserving pointer provenance so the concurrent hand-off passes under strict-provenance Miri while remaining lock-free, and drop any boxed value in `AtomicOption::drop`
-- Make dropping a non-empty `spmc::Local` panic without popping and dropping one queued entry first
 - Accumulate popped values in `u64` in the `mpsc`/`spmc` nightly bench tests so they do not overflow `usize` on 32-bit targets

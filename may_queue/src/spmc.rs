@@ -542,9 +542,9 @@ pub fn local<T: 'static>() -> (Steal<T>, Local<T>) {
 /// `push_back`/`pop` take `&self` and use interior mutability (like [`Cell`]),
 /// so the handle is `!Sync` and cannot be shared between threads.
 ///
-/// Dropping a `Local` asserts that the queue is empty and panics if entries
-/// remain, unless the thread is already unwinding. The check does not pop or
-/// drop queued entries.
+/// Dropping a `Local` does not drain the queue: entries that remain stay in
+/// the shared queue and can still be stolen through [`Steal`], or are dropped
+/// when the queue is dropped.
 ///
 /// ```compile_fail,E0277
 /// fn assert_sync<T: Sync>() {}
@@ -638,14 +638,6 @@ impl<T> Steal<T> {
 impl<T> Clone for Steal<T> {
     fn clone(&self) -> Steal<T> {
         Steal(self.0.clone())
-    }
-}
-
-impl<T> Drop for Local<T> {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            assert!(!self.has_tasks(), "queue not empty");
-        }
     }
 }
 
@@ -807,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn local_drop_panics_without_pop() {
+    fn local_drop_keeps_queued_tasks() {
         struct Counted(Arc<AtomicUsize>);
         impl Drop for Counted {
             fn drop(&mut self) {
@@ -819,14 +811,26 @@ mod tests {
         let (steal, local) = super::local::<Counted>();
         local.push_back(Counted(dropped.clone()));
 
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(local)));
-        assert!(res.is_err());
-        // Dropping the non-empty Local must panic without popping an item.
+        // Dropping a non-empty Local does not panic or pop an entry; the
+        // queued task stays available to stealers.
+        drop(local);
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
         assert!(steal.has_tasks());
 
-        drop(steal);
+        let (_other_steal, dst) = super::local::<Counted>();
+        let stolen = steal.steal_into(&dst);
+        assert!(stolen.is_some());
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        drop(stolen);
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
+
+        // If no stealer takes the remaining entry, dropping the queue releases it.
+        let (steal, local) = super::local::<Counted>();
+        local.push_back(Counted(dropped.clone()));
+        drop(local);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        drop(steal);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
     }
 
     #[test]
