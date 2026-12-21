@@ -291,8 +291,10 @@ impl<T> Queue<T> {
                             .store(block_start + BLOCK_SIZE, Ordering::Release);
                         self.head.ptr.store(next, Ordering::Release);
                     } else {
-                        // we have to wait if there is enough data
-                        // if no any more produce, this will be a dead loop
+                        // We have to wait if there is enough data. This rarely
+                        // happens, only in ABA situations where a stale snapshot
+                        // claims a slot that has not been pushed yet; if no more
+                        // data is produced, this will be a dead loop.
                         while pop_index >= self.tail.index.load(Ordering::Acquire) {
                             std::thread::sleep(std::time::Duration::from_millis(10));
                         }
