@@ -57,8 +57,9 @@ benches) plus two backends selected by pointer width:
   (the next pop position is the next block's start), and a reader that pairs
   an older start with a newer head only underestimates the pop index. The
   accepted provenance/head-ABA caveats and stale `tail_block`/`push_index`
-  10 ms sleep/hang caveats of the original algorithm remain (see "Findings"
-  and "Rejected approaches"). `Queue::push` remains `unsafe` (single
+  wait/hang caveats of the original algorithm remain (see "Findings" and
+  "Rejected approaches"). The rare wait loops use `Backoff` spin/yield instead
+  of the original 10 ms sleep. `Queue::push` remains `unsafe` (single
   producer); `pop`/`bulk_pop` remain safe multi-consumer methods.
 - `spmc/ring.rs` (`cfg(not(target_pointer_width = "64"))`): the ring-index +
   block-hint algorithm described below, unchanged. Its wrap-specific test

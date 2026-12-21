@@ -13,7 +13,7 @@
 //!   packed `(block, id)` word, but strict Rust provenance (Miri) flags the
 //!   pointer dance after block reuse.
 //! * Stale `tail_block`/`push_index` snapshots can claim not-yet-pushed slots
-//!   and hit the 10 ms sleep loops (or hang if no producer follows).
+//!   and hit the backoff wait loops (or hang if no producer follows).
 //! * `len`/`is_empty` use a separate head block-start atomic and never
 //!   dereference a block pointer loaded from the packed head.
 
@@ -291,12 +291,22 @@ impl<T> Queue<T> {
                             .store(block_start + BLOCK_SIZE, Ordering::Release);
                         self.head.ptr.store(next, Ordering::Release);
                     } else {
-                        // We have to wait if there is enough data. This rarely
-                        // happens, only in ABA situations where a stale snapshot
-                        // claims a slot that has not been pushed yet; if no more
-                        // data is produced, this will be a dead loop.
+                        // Normally `pop_index < tail.index` because the empty
+                        // check only lets us claim a pushed slot. This wait is
+                        // reached only in the multi-consumer ABA/stale-snapshot
+                        // race: a stalled consumer's packed head snapshot matches
+                        // a recycled block address at the same slot id, so its
+                        // CAS succeeds while its old tail snapshots bypassed the
+                        // empty check. Since a successful CAS means `id` is the
+                        // actual head position, `pop_index` cannot exceed
+                        // `tail.index`, so this is effectively
+                        // `pop_index == tail.index`: we claimed the next slot
+                        // before the producer pushed it. Don't worry, this is
+                        // just like a blocking pop: snooze until the producer
+                        // advances `tail.index` past it; if no producer follows,
+                        // this loops forever.
                         while pop_index >= self.tail.index.load(Ordering::Acquire) {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            backoff.snooze();
                         }
                     }
                     // get the data
@@ -473,11 +483,15 @@ impl<T> Queue<T> {
                         }
                     } else {
                         end = block_start + new_id;
-                        // we have to wait there is enough data, normally this would not happen
-                        // except for the ABA situation
-                        // if no any more data pushed, this will be a dead loop
-                        while end > self.tail.index.load(Ordering::Acquire) {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        // We have to wait if there is enough data. This rarely
+                        // happens, only in ABA situations where a stale snapshot
+                        // claims not-yet-pushed slots; if no more data is
+                        // pushed, this will be a dead loop.
+                        if end > self.tail.index.load(Ordering::Acquire) {
+                            let backoff = Backoff::new();
+                            while end > self.tail.index.load(Ordering::Acquire) {
+                                backoff.snooze();
+                            }
                         }
                     }
 
