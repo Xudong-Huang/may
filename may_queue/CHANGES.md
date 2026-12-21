@@ -5,13 +5,7 @@ All notable changes to `may_queue` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-### Changed
-
-- Use the original packed-pointer `mpsc` tail algorithm on 64-bit targets (the fastest measured implementation), keeping the ring-index plus block-hint implementation for other targets; both backends expose the same public API, and `len`/`is_empty`/`peek` read a separate tail block-start atomic so they never dereference a stale tail block snapshot
-
-## [0.3.0] - 2026-12-20
+## [0.3.0] - 2026-12-21
 
 Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 `Sender`/`Receiver` APIs, and tightens queue safety and tests.
@@ -26,11 +20,12 @@ Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 - Add stable `spsc` tests for `Receiver::peek` and for dropping a non-empty queue across blocks
 - Add stable `spmc` tests for block boundaries, bulk popping, value drops, and concurrent local/steal stress; tighten `spmc` docs and add debug assertions/backoff in `bulk_pop`
 - Expose `mpsc::BLOCK_MASK` and `mpsc::BLOCK_SHIFT` alongside `BLOCK_SIZE`, matching `spsc`/`spmc`
-- Add `mpsc` tests for value-drop accounting across block boundaries and index wrap, concurrent `len` bounds, and reentrant `peek_with`/`bulk_pop` panics
+- Add `mpsc` tests for value-drop accounting across block boundaries and index wrap, concurrent `len` bounds, and reentrant `peek_with`/`bulk_pop` panics; the whole-ring wrap tests run on the non-64-bit `mpsc` backend
 - Add an `spmc` small-stack regression test and directed `Steal::steal_into` ordering coverage; move `spmc` `queue_sanity` and `same_queue_steal_is_noop` out of the nightly-only test module so they run on stable
 
 ### Changed
 
+- Use the original packed-pointer `mpsc` tail algorithm on 64-bit targets (the fastest measured implementation), keeping the ring-index plus block-hint implementation on other targets; both backends expose the same public API, and safe `len`/`is_empty`/`peek` read a separate tail block-start atomic so they never dereference a stale tail block snapshot
 - Change handle operations to take `&self` instead of `&mut self` (`Sender::push`, `Receiver::pop`/`bulk_pop`, `Local::push_back`/`pop`); `Steal::steal_into` now takes `dst: &Local<T>`, `Receiver::peek` now takes `&mut self` so the returned reference cannot alias `pop`, and `spmc::Sender`/`Local` are `!Sync` to keep a single producer
 - Rename the internal `mpsc` head position type from `Position` to `Head`
 - Add a safe `spsc::Receiver::peek` method alongside the unsafe `spsc::Queue::peek`
@@ -38,9 +33,9 @@ Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 - Remove the redundant release fence from `spsc` pushes; the release store on `tail.index` already publishes the slot write
 - Note that `spsc::Queue::len`/`is_empty` are approximate under concurrency, and warn about the inline `SmallVec` stack cost of `spsc::bulk_pop`
 - Make `may_queue::spsc::Queue` `!Sync` so safe code cannot run multiple producers or consumers, and implement `Send` for the split `Sender`/`Receiver` halves for any `T: Send`
-- Optimize the `mpsc` block-boundary handoff by separating the tail index and block hint onto different cache lines, publishing the last slot after releasing the switch, and preallocating the next-next block from the slot-0 producer (with a boundary fallback) so the last-slot producer normally performs no allocation
-- Free completed `mpsc` blocks immediately at block boundaries instead of delaying reclamation by one block through `old_block`; producers install `block.next` before publishing the last slot ready, so no producer can still access the old block
-- Replace the `mpsc` consumer's `wait_next_block` spin loop with a plain Acquire load and debug assertion (`next_block`), since `push` always installs `next` before a block's last slot becomes visible
+- On the non-64-bit (ring-index) `mpsc` backend, optimize the block-boundary handoff by separating the tail index and block hint onto different cache lines, publishing the last slot after releasing the switch, and preallocating the next-next block from the slot-0 producer (with a boundary fallback) so the last-slot producer normally performs no allocation
+- On the non-64-bit `mpsc` backend, free completed blocks immediately at block boundaries instead of delaying reclamation by one block through `old_block`; producers install `block.next` before publishing the last slot ready, so no producer can still access the old block
+- On the non-64-bit `mpsc` backend, replace the consumer's `wait_next_block` spin loop with a plain Acquire load and debug assertion (`next_block`), since `push` always installs `next` before a block's last slot becomes visible
 - Mark `mpsc::Queue::pop`/`bulk_pop` unsafe and document their single-consumer requirement; update internal callers to uphold and document it
 - Make `spmc::Queue::len` safe by reading the monotonic head/tail indices directly, and document that the result is approximate under concurrency
 - Mark `spmc::Queue::push` unsafe and document its single-producer requirement; `Local::push_back` remains the safe entry point
@@ -60,7 +55,7 @@ Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 - Wrap `mpsc`/`spmc` queue indices within the `0..TAIL_SWITCH`/`0..HEAD_SWITCH` ring instead of colliding with the switch bit, use ring-distance checks for empty/len/bulk pops, and add wrap tests
 - Handle `usize` index wrap in `spsc::Queue::bulk_pop` without overflow or underflow, and add wrap tests for `pop` and `bulk_pop`
 - Fix the unused `std::ptr` import warning when `may_queue` is built without the `inner_cache` feature
-- Fix `mpsc` tail ABA and stale tail-block reads: track the tail with a monotonic index plus a block hint (switch bit at block boundaries), remove the `BlockNode::start` field and tail-block snapshot dereference, and use the top bit of `usize` for portability
+- Fix `mpsc` tail ABA and stale tail-block reads on non-64-bit targets: track the tail with a monotonic index plus a block hint (switch bit at block boundaries), remove the `BlockNode::start` field and tail-block snapshot dereference, and use the top bit of `usize` for portability; 64-bit targets keep the original packed-pointer tail algorithm
 - Fix `spmc::Steal::steal_into` self-steal detection to compare the shared `Queue` allocation with `Arc::ptr_eq` instead of comparing the handle addresses
 - Track the `spmc` head as a monotonic index with a separate block-pointer hint (updated under a rare block-switch flag), eliminating the head pointer ABA race without deferred reclamation, per-pop table lookups, or pointer tagging; use the top bit of `usize` for the switch flag so 32-bit targets compile
 - Store the `spmc` tail as a monotonic index atomic plus a producer-only block pointer, removing the torn `tail.index`/`tail.block` snapshots and the 10ms post-CAS sleep loops in `pop`/`bulk_pop`
