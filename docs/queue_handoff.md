@@ -5,6 +5,34 @@ Branch: `queue-redesign`
 Latest queue code commit: `5309904`
 Latest docs/changelog commit: `6cebffe`
 
+## 2026-12-21 update (`queue_refine`)
+
+`may_queue/src/mpsc` is split into `mpsc/mod.rs` (constants, split
+`Sender`/`Receiver`/`channel`, shared stable tests and nightly benches) plus
+two backends selected by pointer width:
+
+- `mpsc/legacy.rs` (`cfg(target_pointer_width = "64")`): the original 0.2.0
+  packed-pointer tail algorithm, including the `old_block` one-block delayed
+  reclamation and `wait_next_block`. A separate `Tail::block_start` atomic
+  publishes the current tail block's start index (stored after the tail
+  pointer store at a block handoff), so `push_index` — and therefore safe
+  `len`/`is_empty`/`peek` from any thread — never dereferences a stale
+  packed-tail block snapshot. The accepted provenance/tail-ABA caveats of the
+  original algorithm remain (see the "Findings" and "Rejected approaches"
+  sections below).
+- `mpsc/ring.rs` (`cfg(not(target_pointer_width = "64"))`): the ring-index +
+  block-hint algorithm described below, unchanged. Its wrap-specific tests
+  (`index_wrap`, `drop_drops_every_value_once_across_wrap`) now live under
+  `mpsc::ring::tests` and only compile on non-64-bit targets.
+
+The tail block-start atomic was added because the current public API exposes
+safe `len`/`is_empty`; the original `push_index` dereferenced the tail block
+from the loaded packed pointer, which is stale-deref-unsafe for non-consumer
+callers. Readers load `block_start` before the packed pointer while the
+last-slot producer stores the pointer before `block_start`, so a reader can
+only observe an accurate or underestimated push index, never one past the
+claimed tail.
+
 Note: `may_queue/src/lib.rs` uses `#[cfg(all(nightly, test))]` for its
 `test_queue` helper module. Keep it as-is unless the test helper gating is
 intentionally revisited.

@@ -1,0 +1,527 @@
+//! Original packed-pointer mpsc backend used on 64-bit targets.
+//!
+//! The tail is a single atomic word packing the block address in the upper
+//! bits and the slot id in the low [`BLOCK_SHIFT`](super::BLOCK_SHIFT) bits
+//! (`BlockNode` is 64-byte aligned). The top pointer bit is a switch lock held
+//! while the last-slot producer moves the tail to the next block.
+//!
+//! This is the fastest measured implementation (performance is the first
+//! priority), with the caveats documented in `docs/queue_handoff.md`:
+//!
+//! * A recycled block address can make a stalled producer's CAS match a
+//!   reused address plus the same slot id. Hardware still CASes the full
+//!   packed `(block, id)` word, but strict Rust provenance (Miri) flags the
+//!   pointer dance after block reuse.
+//! * `push_index` must not dereference a stale tail-block snapshot from a
+//!   non-consumer thread. A separate `block_start` atomic is kept for the
+//!   current tail block, so safe `len`/`is_empty`/`peek` reads never touch a
+//!   block pointer loaded from the packed tail.
+
+use crossbeam_utils::{Backoff, CachePadded};
+use smallvec::SmallVec;
+
+use crate::atomic::{AtomicPtr, AtomicUsize};
+
+use std::cell::UnsafeCell;
+use std::cmp;
+use std::marker::PhantomData;
+use std::mem::MaybeUninit;
+use std::ptr;
+use std::sync::atomic::Ordering;
+
+use super::{BLOCK_MASK, BLOCK_SIZE};
+
+/// Top bit of the packed tail, used as the block-switch lock while the
+/// last-slot producer installs the next block.
+const TAIL_SWITCH: usize = 1usize << 63;
+
+// `BlockNode` must be aligned enough for the low slot-id bits of a block
+// pointer to be free, and the switch bit must not overlap the id.
+const _: () = assert!(BLOCK_SIZE <= std::mem::align_of::<BlockNode<()>>());
+const _: () = assert!(TAIL_SWITCH > BLOCK_SIZE);
+
+/// A slot in a block.
+struct Slot<T> {
+    /// The value.
+    value: UnsafeCell<MaybeUninit<T>>,
+    ready: AtomicUsize,
+}
+
+impl<T> std::panic::RefUnwindSafe for Slot<T> {}
+
+/// a block node contains a bunch of items stored in a array
+/// this could make the malloc/free not that frequent, also
+/// the array could speed up list operations
+#[repr(align(64))]
+struct BlockNode<T> {
+    data: [Slot<T>; BLOCK_SIZE],
+    next: AtomicPtr<BlockNode<T>>,
+    /// Global index of slot 0 in this block.
+    start: usize,
+}
+
+/// we don't implement the block node Drop trait
+/// the queue is responsible to drop all the items
+/// and would call its get() method for the dropping
+impl<T> BlockNode<T> {
+    /// Allocate the block directly on the heap.
+    ///
+    /// `Box::new(BlockNode { .. })` first materialises the whole node -
+    /// BLOCK_SIZE slots of `T` - on the caller's stack and then moves it to
+    /// the heap. With a large `T` on a small coroutine stack that is a
+    /// guard-page hit at an arbitrary push, and a coroutine killed by stack
+    /// overflow does not unwind, so the queue is left corrupted mid-push
+    /// and every later consumer blocks forever.
+    ///
+    /// `alloc_zeroed` never touches the stack: zeroed memory is a valid
+    /// state for every field here (atomics at 0 / null, `MaybeUninit`
+    /// slots), and any non-zero field is written through a raw pointer, so
+    /// no `BlockNode` value ever exists on the stack. Blocks are freed with
+    /// `Box::from_raw`, which pairs with the global allocator used here.
+    fn new_box(start: usize) -> *mut BlockNode<T> {
+        unsafe {
+            let layout = std::alloc::Layout::new::<BlockNode<T>>();
+            let ptr = std::alloc::alloc_zeroed(layout).cast::<BlockNode<T>>();
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            ptr::addr_of_mut!((*ptr).start).write(start);
+            ptr
+        }
+    }
+
+    /// write index with data
+    #[inline]
+    fn set(&self, id: usize, v: T) {
+        debug_assert!(id < BLOCK_SIZE);
+        unsafe {
+            let data = self.data.get_unchecked(id);
+            data.value.get().write(MaybeUninit::new(v));
+
+            // mark the data ready; the release store publishes the value
+            data.ready.store(1, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn try_get(&self, id: usize) -> Option<T> {
+        debug_assert!(id < BLOCK_SIZE);
+        let data = unsafe { self.data.get_unchecked(id) };
+        if data.ready.load(Ordering::Acquire) != 0 {
+            Some(unsafe { data.value.get().read().assume_init() })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: usize) -> T {
+        debug_assert!(id < BLOCK_SIZE);
+        let data = unsafe { self.data.get_unchecked(id) };
+        while data.ready.load(Ordering::Acquire) == 0 {
+            std::hint::spin_loop();
+        }
+        unsafe { data.value.get().read().assume_init() }
+    }
+
+    /// Peek the indexed value.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no pop/bulk_pop runs while the returned reference is
+    /// held.
+    #[inline]
+    unsafe fn peek(&self, id: usize) -> &T {
+        let data = unsafe { self.data.get_unchecked(id) };
+        while data.ready.load(Ordering::Acquire) == 0 {
+            std::hint::spin_loop();
+        }
+        (*data.value.get()).assume_init_ref()
+    }
+
+    #[inline]
+    fn wait_next_block(&self) -> *mut BlockNode<T> {
+        let mut next: *mut BlockNode<T> = self.next.load(Ordering::Acquire);
+        while next.is_null() {
+            std::hint::spin_loop();
+            next = self.next.load(Ordering::Acquire);
+        }
+        next
+    }
+
+    #[inline]
+    fn copy_to_bulk(&self, start: usize, end: usize) -> SmallVec<[T; BLOCK_SIZE]> {
+        let len = end - start;
+        let start = start & BLOCK_MASK;
+        SmallVec::from_iter((start..start + len).map(|i| self.get(i)))
+    }
+}
+
+/// return the bulk end with in the block
+#[inline]
+fn bulk_end(start: usize, end: usize) -> usize {
+    let block_end = (start + BLOCK_SIZE) & !BLOCK_MASK;
+    cmp::min(end, block_end)
+}
+
+#[inline]
+fn unpack<T>(ptr: *mut BlockNode<T>) -> (*mut BlockNode<T>, usize) {
+    let index = ptr.addr() & BLOCK_MASK;
+    (ptr.map_addr(|a| a & !BLOCK_MASK), index)
+}
+
+#[inline]
+fn pack<T>(ptr: *const BlockNode<T>, index: usize) -> *mut BlockNode<T> {
+    ptr.cast_mut().map_addr(|a| a | index)
+}
+
+/// Consumer position. Only the single consumer updates it; the atomics exist
+/// for interior mutability behind `&self` and for concurrent `len` reads.
+#[derive(Debug)]
+struct Head<T> {
+    /// Global index of the next pop.
+    index: AtomicUsize,
+
+    /// Block containing the next pop index.
+    block: AtomicPtr<BlockNode<T>>,
+}
+
+impl<T> Head<T> {
+    fn new(block: *mut BlockNode<T>) -> Self {
+        Head {
+            index: AtomicUsize::new(0),
+            block: AtomicPtr::new(block),
+        }
+    }
+}
+
+/// Multi-producer tail position. `ptr` is the packed `(block | id)` word with
+/// `TAIL_SWITCH` set while the last-slot producer moves to the next block.
+/// `block_start` mirrors the current tail block's start index so `push_index`
+/// can be computed without dereferencing a block snapshot.
+#[derive(Debug)]
+struct Tail<T> {
+    ptr: AtomicPtr<BlockNode<T>>,
+    block_start: AtomicUsize,
+}
+
+/// An unbounded multi-producer, single-consumer queue.
+///
+/// On 64-bit targets this uses the original packed-pointer tail algorithm
+/// (see the backend source for the accepted provenance/ABA caveats).
+#[derive(Debug)]
+pub struct Queue<T> {
+    // -----------------------------------------
+    // use for push
+    tail: CachePadded<Tail<T>>,
+
+    // ----------------------------------------
+    // use for pop
+    head: Head<T>,
+
+    // Used to delay the drop of the old block by one block, so a producer
+    // that finished the previous block's last slot can still read its `next`
+    // and `start` fields while the consumer advances.
+    old_block: AtomicPtr<BlockNode<T>>,
+
+    /// Indicates that dropping a `Queue<T>` may drop values of type `T`.
+    _marker: PhantomData<T>,
+}
+
+unsafe impl<T: Send> Send for Queue<T> {}
+unsafe impl<T: Send> Sync for Queue<T> {}
+
+// The old_block field prevents deriving RefUnwindSafe.
+impl<T> std::panic::RefUnwindSafe for Queue<T> {}
+
+impl<T> Queue<T> {
+    /// create an mpsc queue
+    pub fn new() -> Self {
+        let init_block = BlockNode::new_box(0);
+        let next_block = BlockNode::new_box(BLOCK_SIZE);
+        unsafe { &*init_block }
+            .next
+            .store(next_block, Ordering::Relaxed);
+        Queue {
+            head: Head::new(init_block),
+            tail: CachePadded::new(Tail {
+                ptr: AtomicPtr::new(init_block),
+                block_start: AtomicUsize::new(0),
+            }),
+            old_block: AtomicPtr::new(ptr::null_mut()),
+            _marker: PhantomData,
+        }
+    }
+
+    /// push a value to the back of queue
+    pub fn push(&self, v: T) {
+        let backoff = Backoff::new();
+        let mut tail = self.tail.ptr.load(Ordering::Acquire);
+
+        loop {
+            // Clear the switch bit so the expected value matches only when
+            // no producer is at a block boundary; a CAS against a switched
+            // tail fails and retries.
+            tail = tail.map_addr(|a| a & !TAIL_SWITCH);
+            // the block may be stale, only dereference it after the CAS succeeds
+            let (block_ptr, id) = unpack(tail);
+
+            let new_tail = if id < BLOCK_MASK {
+                pack(block_ptr, id + 1)
+            } else {
+                tail.map_addr(|a| a | TAIL_SWITCH)
+            };
+
+            match self.tail.ptr.compare_exchange_weak(
+                tail,
+                new_tail,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let block = unsafe { &*block_ptr };
+                    // Capture the next block's start before publishing the
+                    // slot: the consumer may advance past this block as soon
+                    // as the last slot is visible.
+                    let next_start = block.start + BLOCK_SIZE;
+                    // set the data
+                    block.set(id, v);
+                    // the block may be released here by the consumer,
+                    // so we need to use old_block to delay the drop
+                    if id == BLOCK_MASK {
+                        let new_block = BlockNode::new_box(next_start + BLOCK_SIZE);
+                        let next_block = block.wait_next_block();
+                        // install the next-next block
+                        unsafe { &*next_block }
+                            .next
+                            .store(new_block, Ordering::Release);
+                        self.tail.ptr.store(next_block, Ordering::Release);
+                        // Publish after the pointer store: readers load
+                        // `block_start` before `ptr`, so a reader that sees
+                        // this start must also see the new (id 0) tail and
+                        // can never pair the new start with the old id 63.
+                        self.tail.block_start.store(next_start, Ordering::Release);
+                    }
+                    return;
+                }
+                Err(old) => {
+                    tail = old;
+                    backoff.spin();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn push_index(&self) -> usize {
+        let block_start = self.tail.block_start.load(Ordering::Acquire);
+        let tail = self.tail.ptr.load(Ordering::Acquire);
+        block_start + (tail.addr() & BLOCK_MASK)
+    }
+
+    /// pop from the queue, if it's empty return None
+    ///
+    /// # Safety
+    ///
+    /// Only one thread may consume items from the queue at a time (this
+    /// includes `pop` and `bulk_pop`). The head position is updated with
+    /// unsynchronized loads and stores.
+    pub unsafe fn pop(&self) -> Option<T> {
+        let head_ptr = unsafe { self.head.block.unsync_load() };
+        let head = unsafe { &*head_ptr };
+        let pop_index = unsafe { self.head.index.unsync_load() };
+        let id = pop_index & BLOCK_MASK;
+
+        // get the data
+        let data = match head.try_get(id) {
+            Some(v) => v,
+            None => {
+                if pop_index >= self.push_index() {
+                    return None;
+                } else {
+                    head.get(id)
+                }
+            }
+        };
+
+        // Release so concurrent `len` loads see this head position only after
+        // the matching tail index (and thus the popped slot) is visible.
+        self.head.index.store(pop_index + 1, Ordering::Release);
+
+        if id == BLOCK_MASK {
+            // we need to delay the drop of the block to let the push's
+            // `wait_next_block` and `start` read complete
+            self.swap_and_free_old_block(head_ptr);
+
+            let next_block = head.wait_next_block();
+            self.head.block.store(next_block, Ordering::Relaxed);
+        }
+
+        Some(data)
+    }
+
+    /// fast pop from the queue, if it's empty return None, or else return `SmallVec<[T; BLOCK_SIZE]>`
+    /// don't check the push index, but only the ready flag
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure single-consumer access and pass the current head
+    /// block for `index`.
+    #[inline]
+    unsafe fn fast_bulk_pop(
+        &self,
+        index: usize,
+        head_ptr: *mut BlockNode<T>,
+    ) -> SmallVec<[T; BLOCK_SIZE]> {
+        let head = unsafe { &*head_ptr };
+        // only pop within a block
+        let block_end = (index + BLOCK_SIZE) & !BLOCK_MASK;
+        let len = block_end - index;
+
+        let mut value = SmallVec::new();
+        let start = index & BLOCK_MASK;
+        for i in start..start + len {
+            match head.try_get(i) {
+                Some(v) => value.push(v),
+                None => break,
+            }
+        }
+
+        if value.is_empty() {
+            return value;
+        }
+
+        let new_index = index + value.len();
+        // Release pairs with `len`'s acquire load of the head index.
+        self.head.index.store(new_index, Ordering::Release);
+
+        // free the old block node
+        if new_index & BLOCK_MASK == 0 {
+            self.swap_and_free_old_block(head_ptr);
+
+            let next_block = head.wait_next_block();
+            self.head.block.store(next_block, Ordering::Relaxed);
+        }
+
+        value
+    }
+
+    /// pop from the queue, if it's empty return None, or else return `SmallVec<[T; BLOCK_SIZE]>`
+    ///
+    /// The returned `SmallVec` stores up to `BLOCK_SIZE` values inline, so
+    /// calling this with a large `T` on a small stack can use
+    /// `size_of::<T>() * BLOCK_SIZE` bytes of stack.
+    ///
+    /// If the head slot has not been published yet, this may spin until the
+    /// producer(s) that reserved the current block's slots publish them.
+    ///
+    /// # Safety
+    ///
+    /// Only one thread may consume items from the queue at a time (this
+    /// includes `pop` and `bulk_pop`). The head position is updated with
+    /// unsynchronized loads and stores.
+    pub unsafe fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+        let pop_index = unsafe { self.head.index.unsync_load() };
+        let head_ptr = unsafe { self.head.block.unsync_load() };
+        let v = unsafe { self.fast_bulk_pop(pop_index, head_ptr) };
+        if !v.is_empty() {
+            return v;
+        }
+
+        let push_index = self.push_index();
+        if pop_index >= push_index {
+            return SmallVec::new();
+        }
+
+        // only pop within a block
+        let end = bulk_end(pop_index, push_index);
+        let head = unsafe { &*head_ptr };
+        let value = head.copy_to_bulk(pop_index, end);
+
+        let new_index = end;
+        // Release pairs with `len`'s acquire load of the head index.
+        self.head.index.store(new_index, Ordering::Release);
+
+        // free the old block node
+        if new_index & BLOCK_MASK == 0 {
+            self.swap_and_free_old_block(head_ptr);
+
+            let next_block = head.wait_next_block();
+            self.head.block.store(next_block, Ordering::Relaxed);
+        }
+
+        value
+    }
+
+    /// Get an approximate number of elements in the queue.
+    ///
+    /// The head and tail indices are not snapshotted atomically, so under
+    /// concurrent access the returned value may over- or underestimate the
+    /// queue length, but it never underflows.
+    #[inline]
+    pub fn len(&self) -> usize {
+        let pop_index = self.head.index.load(Ordering::Acquire);
+        let push_index = self.push_index();
+        push_index.saturating_sub(pop_index)
+    }
+
+    /// Check whether the queue is empty, approximately under concurrency.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Peek the head value.
+    ///
+    /// Returns `None` if the queue is empty. The producer may continue pushing
+    /// to the tail while the returned reference is held.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure single-consumer access and that no pop/bulk_pop runs
+    /// while the returned reference is held.
+    #[inline]
+    pub unsafe fn peek(&self) -> Option<&T> {
+        let pop_index = unsafe { self.head.index.unsync_load() };
+        let push_index = self.push_index();
+        if pop_index >= push_index {
+            return None;
+        }
+
+        let head = unsafe { &*self.head.block.unsync_load() };
+        Some(unsafe { head.peek(pop_index & BLOCK_MASK) })
+    }
+
+    /// free the previously consumed block and keep `block` alive until the next call,
+    /// so that a concurrent push can still read its `next` and `start` fields
+    #[inline]
+    fn swap_and_free_old_block(&self, block: *mut BlockNode<T>) {
+        let old = self.old_block.swap(block, Ordering::Relaxed);
+        if !old.is_null() {
+            drop(unsafe { Box::from_raw(old) });
+        }
+    }
+}
+
+impl<T> Drop for Queue<T> {
+    fn drop(&mut self) {
+        // Drain one item at a time. bulk_pop() returns
+        // SmallVec<[T; BLOCK_SIZE]>, which reserves BLOCK_SIZE payloads
+        // inline on the dropping stack - for a large T that alone can
+        // overflow a small coroutine stack. pop() moves one T at a time.
+        while unsafe { self.pop() }.is_some() {}
+        let head_index = self.head.index.load(Ordering::Acquire);
+        assert_eq!(head_index, self.push_index());
+
+        let head = self.head.block.load(Ordering::Acquire);
+        let tail = self.tail.ptr.load(Ordering::Acquire);
+        let (block, _id) = unpack(tail);
+        assert_eq!(block, head);
+
+        let next_block = unsafe { &*block }.next.load(Ordering::Acquire);
+        assert!(!next_block.is_null());
+        let _unused_block = unsafe { Box::from_raw(block) };
+        let _unused_block = unsafe { Box::from_raw(next_block) };
+        self.swap_and_free_old_block(ptr::null_mut());
+    }
+}

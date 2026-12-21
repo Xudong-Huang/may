@@ -5,6 +5,12 @@ All notable changes to `may_queue` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Use the original packed-pointer `mpsc` tail algorithm on 64-bit targets (the fastest measured implementation), keeping the ring-index plus block-hint implementation for other targets; both backends expose the same public API, and `len`/`is_empty`/`peek` read a separate tail block-start atomic so they never dereference a stale tail block snapshot
+
 ## [0.3.0] - 2026-12-20
 
 Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split

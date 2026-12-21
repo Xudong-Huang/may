@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - store `EventSubscriber`'s event source as a thin pointer plus a type-erased subscribe function, removing the `transmute` lifetime erasure from the `yield_with` helpers (internal cleanup, no API change)
 - enable `#![deny(missing_docs)]` and document the remaining public API items (documentation only, no API change)
 - update `may_queue` to 0.3.0 with the queue redesign for ABA-free safety and split `Sender`/`Receiver` APIs; this includes breaking `may::queue` API changes (`mpsc::Queue::pop`/`bulk_pop`, `spmc::Queue::push` and `spsc::Queue::peek`/`mpsc::Queue::peek` are now unsafe, `spsc::Queue` is `!Sync`, `spmc::Sender`/`Local` are `!Sync`, handle operations take `&self`, and `Receiver::peek`/`peek_with` provide safe peeking)
+- use the original packed-pointer `mpsc` tail algorithm in `may_queue` on 64-bit targets, keeping the index-based implementation on other targets (internal performance change; public API unchanged)
 
 ### Fixed
 
