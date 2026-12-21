@@ -272,6 +272,13 @@ impl<T> Queue<T> {
                 tail.map_addr(|a| a | TAIL_SWITCH)
             };
 
+            // Even if ABA happens because a freed block's address is reused
+            // for a later block at the same slot id, the CAS is still safe:
+            // the packed word fully encodes the claimed (block address, slot
+            // id), so a successful CAS moves the tail from that exact position
+            // to the next one and `block_ptr`/`id` still name the current tail
+            // block and slot. Strict provenance tools (Miri) may still flag
+            // the recycled pointer; see the module docs.
             match self.tail.ptr.compare_exchange_weak(
                 tail,
                 new_tail,
