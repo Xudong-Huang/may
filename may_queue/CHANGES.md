@@ -5,19 +5,6 @@ All notable changes to `may_queue` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-### Changed
-
-- Clarify the `mpsc` module and backend docs on the 64-bit packed-pointer provenance/ABA caveat and the non-64-bit theoretical index-wrap ABA window
-- Fix the `mpsc_list_v1` reference/link-bit comment and name the link-bit and reference-count mask constants explicitly
-
-### Fixed
-
-- Use an `AtomicPtr` for `AtomicOption`'s boxed fallback instead of `AtomicCell<Option<Box<T>>>`, preserving pointer provenance so the concurrent hand-off passes under strict-provenance Miri while remaining lock-free, and drop any boxed value in `AtomicOption::drop`
-- Make dropping a non-empty `spmc::Local` panic without popping and dropping one queued entry first
-- Accumulate popped values in `u64` in the `mpsc`/`spmc` nightly bench tests so they do not overflow `usize` on 32-bit targets
-
 ## [0.3.0] - 2026-12-21
 
 Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
@@ -57,6 +44,8 @@ Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 - Remove the redundant release fence from `mpsc` slot publication; the `Release` store on the ready flag already publishes the slot value
 - Document `mpsc` `len`/`is_empty` approximate semantics, `bulk_pop` stack and producer-wait behavior, and the item-wise `Drop` drain rationale; also document `spmc` `bulk_pop`/`Steal::steal_into` inline `SmallVec` stack cost, approximate `len`/`has_tasks` semantics, clarify `steal_into` batch/ordering and same-queue no-op semantics, document `Local`'s drop panic contract, and note why `spmc` receivers have no peek APIs
 - Share the reservation and block-handoff loop between `spmc::Queue::pop` and `local_pop`
+- Clarify the `mpsc` module and backend docs on the 64-bit packed-pointer provenance/ABA caveat and the non-64-bit theoretical index-wrap ABA window
+- Fix the `mpsc_list_v1` reference/link-bit comment and name the link-bit and reference-count mask constants explicitly
 
 ### Removed
 
@@ -73,3 +62,6 @@ Breaking release. Redesigns `mpsc`/`spmc` for ABA-free safety, adds split
 - Track the `spmc` head as a monotonic index with a separate block-pointer hint (updated under a rare block-switch flag), eliminating the head pointer ABA race without deferred reclamation, per-pop table lookups, or pointer tagging; use the top bit of `usize` for the switch flag so 32-bit targets compile
 - Store the `spmc` tail as a monotonic index atomic plus a producer-only block pointer, removing the torn `tail.index`/`tail.block` snapshots and the 10ms post-CAS sleep loops in `pop`/`bulk_pop`
 - Use `Release` stores for `mpsc` head-index updates so concurrent `len`/`is_empty` loads cannot observe a stale tail index and wrap
+- Use an `AtomicPtr` for `AtomicOption`'s boxed fallback instead of `AtomicCell<Option<Box<T>>>`, preserving pointer provenance so the concurrent hand-off passes under strict-provenance Miri while remaining lock-free, and drop any boxed value in `AtomicOption::drop`
+- Make dropping a non-empty `spmc::Local` panic without popping and dropping one queued entry first
+- Accumulate popped values in `u64` in the `mpsc`/`spmc` nightly bench tests so they do not overflow `usize` on 32-bit targets
