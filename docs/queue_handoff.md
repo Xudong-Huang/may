@@ -54,13 +54,25 @@ benches) plus two backends selected by pointer width:
   (Release) before the packed head store at a block handoff, so `head_index`
   (used by safe `len`/`is_empty`) never dereferences a block loaded from the
   packed head: while the switch bit is set the slot offset is treated as 0
-  (the next pop position is the next block's start), and a reader that pairs
-  an older start with a newer head only underestimates the pop index. The
-  accepted provenance/head-ABA caveats and stale `tail_block`/`push_index`
-  wait/hang caveats of the original algorithm remain (see "Findings" and
-  "Rejected approaches"). The rare wait loops use `Backoff` spin/yield instead
-  of the original 10 ms sleep. `Queue::push` remains `unsafe` (single
-  producer); `pop`/`bulk_pop` remain safe multi-consumer methods.
+  (the computed pop index is at most the real next pop position, never an
+  overestimate), and a reader that pairs an older start with a newer head only
+  underestimates the pop index. The accepted provenance/head-ABA caveats of
+  the original algorithm remain (see "Findings" and "Rejected approaches").
+  Stale `tail_block`/`push_index` snapshots can still speculatively claim
+  not-yet-pushed slots in `pop`, `local_pop`, and `bulk_pop`, but all three
+  share `Queue::rollback_head`: it returns as soon as
+  `tail.index >= ready_at` (producer caught up, caller reads normally),
+  otherwise restores `head` with a weak CAS (`AcqRel`/`Relaxed` failure) after
+  an Acquire head pre-check and uses `Backoff::snooze` while waiting for other
+  speculative claimants ahead to roll back. No block-reuse ABA is possible
+  during rollback because the unread claimed slot keeps `used > 0`.
+  `bulk_pop` retries the outer loop with fresh snapshots after a rollback;
+  switch-bit recovery paths use the same helper. `local_pop` no longer has the
+  skip-slot `tail.index += 1` path or its `assert_eq!`. There is no producer
+  wait loop left, so speculative claims no longer hang when no producer
+  follows; rollback progress depends on speculative claimants ahead resuming
+  (or the producer advancing `tail.index`). `Queue::push` remains `unsafe`
+  (single producer); `pop`/`bulk_pop` remain safe multi-consumer methods.
 - `spmc/ring.rs` (`cfg(not(target_pointer_width = "64"))`): the ring-index +
   block-hint algorithm described below, unchanged. Its wrap-specific test
   (`index_wrap`) now lives under `spmc::ring::tests` and only compiles on

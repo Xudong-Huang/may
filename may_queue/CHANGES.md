@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Use the original packed-pointer `spmc` head algorithm on 64-bit targets (the fastest measured implementation), keeping the ring-index plus block-hint implementation on other targets; both backends expose the same public API, and safe `len`/`is_empty` read a separate head block-start atomic so they never dereference a stale head block snapshot
-- Replace the legacy `spmc` 10 ms sleep waits in `pop`/`bulk_pop` (rare stale-snapshot/ABA recovery) with `Backoff` spin/yield so a following producer is not delayed by 10 ms
+- Roll back speculative `spmc` claims of not-yet-pushed slots with a CAS in `pop`/`local_pop`/`bulk_pop` (shared `Queue::rollback_head` helper) instead of waiting for a producer, so a missing producer no longer hangs; `bulk_pop` retries with fresh snapshots, and `local_pop` no longer skips a slot by advancing `tail.index` or asserts on the stale-snapshot/ABA race
 
 ## [0.3.0] - 2026-12-21
 

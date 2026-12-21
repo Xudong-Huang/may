@@ -12,8 +12,9 @@
 //!   reused address plus the same slot id. Hardware still CASes the full
 //!   packed `(block, id)` word, but strict Rust provenance (Miri) flags the
 //!   pointer dance after block reuse.
-//! * Stale `tail_block`/`push_index` snapshots can claim not-yet-pushed slots
-//!   and hit the backoff wait loops (or hang if no producer follows).
+//! * Stale `tail_block`/`push_index` snapshots can speculatively claim
+//!   not-yet-pushed slots; the claim is rolled back with a CAS before
+//!   returning `None`, so no producer is required to make progress.
 //! * `len`/`is_empty` use a separate head block-start atomic and never
 //!   dereference a block pointer loaded from the packed head.
 
@@ -237,6 +238,46 @@ impl<T> Queue<T> {
         self.tail.index.store(new_index, Ordering::Release);
     }
 
+    /// Roll back a speculative head claim from `new_head` to `head` unless the
+    /// producer has already pushed everything up to `ready_at`.
+    ///
+    /// Returns `true` if the head was restored to `head`, or `false` once
+    /// `tail.index >= ready_at` (the claimed slots are now pushed and the
+    /// caller should read them normally).
+    ///
+    /// No block-reuse ABA is possible here: the caller's claimed slot(s) are
+    /// still unread (`used` has not been decremented), so the block cannot be
+    /// freed or reallocated at the same address. A matching `new_head` can
+    /// only come from speculative claimants ahead of us rolling back within
+    /// the same live block. The CAS only fails while another consumer has
+    /// speculatively claimed past us; that consumer rolls back through this
+    /// same path (or the producer advances `tail.index`, exiting via the
+    /// check above), so rollbacks cascade back to us.
+    #[inline]
+    fn rollback_head(
+        &self,
+        head: *mut BlockNode<T>,
+        new_head: *mut BlockNode<T>,
+        ready_at: usize,
+    ) -> bool {
+        let backoff = Backoff::new();
+        while ready_at > self.tail.index.load(Ordering::Acquire) {
+            // Avoid taking the head cache line exclusively when another
+            // consumer has already moved it.
+            if std::ptr::eq(self.head.ptr.load(Ordering::Acquire), new_head)
+                && self
+                    .head
+                    .ptr
+                    .compare_exchange_weak(new_head, head, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return true;
+            }
+            backoff.snooze();
+        }
+        false
+    }
+
     /// pop from the queue, if it's empty return None
     pub fn pop(&self) -> Option<T> {
         let backoff = Backoff::new();
@@ -277,11 +318,9 @@ impl<T> Queue<T> {
                     let block_start = block.start.load(Ordering::Relaxed);
                     let pop_index = block_start + id;
                     if id == BLOCK_MASK {
-                        push_index = self.tail.index.load(Ordering::Acquire);
-                        // we need to check if there is enough data
-                        if pop_index >= push_index {
-                            // recover the old head, and return None
-                            self.head.ptr.store(head, Ordering::Release);
+                        // If the last slot has not been pushed yet, roll the
+                        // claim back and report empty.
+                        if self.rollback_head(head, new_head, pop_index + 1) {
                             return None;
                         }
 
@@ -290,24 +329,11 @@ impl<T> Queue<T> {
                             .start
                             .store(block_start + BLOCK_SIZE, Ordering::Release);
                         self.head.ptr.store(next, Ordering::Release);
-                    } else {
-                        // Normally `pop_index < tail.index` because the empty
-                        // check only lets us claim a pushed slot. This wait is
-                        // reached only in the multi-consumer ABA/stale-snapshot
-                        // race: a stalled consumer's packed head snapshot matches
-                        // a recycled block address at the same slot id, so its
-                        // CAS succeeds while its old tail snapshots bypassed the
-                        // empty check. Since a successful CAS means `id` is the
-                        // actual head position, `pop_index` cannot exceed
-                        // `tail.index`, so this is effectively
-                        // `pop_index == tail.index`: we claimed the next slot
-                        // before the producer pushed it. Don't worry, this is
-                        // just like a blocking pop: snooze until the producer
-                        // advances `tail.index` past it; if no producer follows,
-                        // this loops forever.
-                        while pop_index >= self.tail.index.load(Ordering::Acquire) {
-                            backoff.snooze();
-                        }
+                    } else if self.rollback_head(head, new_head, pop_index + 1) {
+                        // ABA/stale-snapshot race: we claimed a slot the
+                        // producer has not pushed yet. It was rolled back; if
+                        // the producer pushed it meanwhile, read it below.
+                        return None;
                     }
                     // get the data
                     let v = block.get(id);
@@ -369,10 +395,11 @@ impl<T> Queue<T> {
                     let block_start = block.start.load(Ordering::Relaxed);
                     let pop_index = block_start + id;
                     if id == BLOCK_MASK {
-                        // we need to check if there is enough data
-                        if pop_index >= push_index {
-                            // recover the old head, and return None
-                            self.head.ptr.store(head, Ordering::Release);
+                        // If the last slot has not been pushed yet, roll the
+                        // claim back and report empty.
+                        if pop_index >= push_index
+                            && self.rollback_head(head, new_head, pop_index + 1)
+                        {
                             return None;
                         }
                         let next = block.next.load(Ordering::Acquire);
@@ -380,15 +407,12 @@ impl<T> Queue<T> {
                             .start
                             .store(block_start + BLOCK_SIZE, Ordering::Release);
                         self.head.ptr.store(next, Ordering::Release);
-                    } else if pop_index >= push_index {
-                        // pop_index never exceed push_index
-                        assert_eq!(pop_index, push_index);
-                        // advance the push index and this slot is ignored
-                        self.tail.index.store(push_index + 1, Ordering::Relaxed);
-                        if block.mark_slots_read(1) {
-                            // we need to free the old block
-                            let _unused_block = unsafe { Box::from_raw(block_ptr) };
-                        }
+                    } else if pop_index >= push_index
+                        && self.rollback_head(head, new_head, pop_index + 1)
+                    {
+                        // ABA/stale-snapshot race: roll back the speculative
+                        // claim (or read the slot below if the producer caught
+                        // up meanwhile).
                         return None;
                     }
 
@@ -420,11 +444,12 @@ impl<T> Queue<T> {
         let mut push_index = self.tail.index.load(Ordering::Acquire);
         let mut tail_block = self.tail.block.load(Ordering::Acquire);
 
-        loop {
+        'outer: loop {
             head = head.map_addr(|a| a & !HEAD_SWITCH);
             let (block, id) = unpack(head);
             let push_id = push_index & BLOCK_MASK;
-            // at least leave one element to the owner
+            // empty: the head is in the tail block and has caught up with
+            // the push index
             if std::ptr::eq(block, tail_block) && id >= push_id {
                 return SmallVec::new();
             }
@@ -465,9 +490,12 @@ impl<T> Queue<T> {
                     if new_id == 0 {
                         push_index = self.tail.index.load(Ordering::Acquire);
                         if pop_index >= push_index {
-                            // recover the old head, and return None
-                            self.head.ptr.store(head, Ordering::Release);
-                            return SmallVec::new();
+                            // If the slot is still unpushed, roll back and
+                            // return empty; otherwise refresh and copy below.
+                            if self.rollback_head(head, new_head, pop_index + 1) {
+                                return SmallVec::new();
+                            }
+                            push_index = self.tail.index.load(Ordering::Acquire);
                         }
                         end = std::cmp::min(block_start + BLOCK_SIZE, push_index);
                         let new_id = end & BLOCK_MASK;
@@ -483,15 +511,15 @@ impl<T> Queue<T> {
                         }
                     } else {
                         end = block_start + new_id;
-                        // We have to wait if there is enough data. This rarely
-                        // happens, only in ABA situations where a stale snapshot
-                        // claims not-yet-pushed slots; if no more data is
-                        // pushed, this will be a dead loop.
-                        if end > self.tail.index.load(Ordering::Acquire) {
-                            let backoff = Backoff::new();
-                            while end > self.tail.index.load(Ordering::Acquire) {
-                                backoff.snooze();
-                            }
+                        // Normally `end <= tail.index` because `new_id` came
+                        // from a tail snapshot. If the ABA/stale-snapshot race
+                        // extended the claimed range past the tail, roll back
+                        // and retry with fresh snapshots; if the producer
+                        // caught up, copy the now-pushed range below.
+                        if self.rollback_head(head, new_head, end) {
+                            push_index = self.tail.index.load(Ordering::Acquire);
+                            tail_block = self.tail.block.load(Ordering::Acquire);
+                            continue 'outer;
                         }
                     }
 
