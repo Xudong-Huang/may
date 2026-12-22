@@ -99,12 +99,10 @@ impl EventSource for PipeRead<'_> {
 mod tests {
     use super::*;
     use crate::io::CoIo;
-    use crate::scheduler::get_scheduler;
     use crate::sync::delay_drop::test_probe;
     use std::fs::OpenOptions;
     use std::io::Read;
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -113,17 +111,11 @@ mod tests {
     /// Regression test for the concurrent-resume race.
     ///
     /// An IOCP completion is handled by the handle's shard worker, which may
-    /// resume the coroutine while the submitting worker is still inside
+    /// resume the coroutine while the submitting thread is still inside
     /// `subscribe`. The resumed coroutine must wait in `DelayDrop::wait` for
     /// the guard on the waiter's original address, not on a moved copy.
     #[test]
     fn concurrent_resume_waits_for_subscribe_guard() {
-        let workers = get_scheduler().workers;
-        if workers < 2 {
-            eprintln!("skipping concurrent resume test: need at least 2 workers");
-            return;
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("race.bin");
         std::fs::write(&path, b"test").unwrap();
@@ -133,13 +125,6 @@ mod tests {
             .custom_flags(FILE_FLAG_OVERLAPPED)
             .open(&path)
             .unwrap();
-
-        // The completion is processed by the handle's shard worker. Run the
-        // coroutine on a different worker so `subscribe` and the completion
-        // can race.
-        let raw = file.as_raw_handle() as usize;
-        let shard = (raw >> 2) % workers;
-        let submit_worker = (shard + 1) % workers;
 
         test_probe::WATCH_ADDR.store(0, Ordering::Release);
         test_probe::WAIT_OBSERVED.store(0, Ordering::Release);
@@ -154,17 +139,25 @@ mod tests {
         *AFTER_SUBMIT_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
 
         let (result_tx, result_rx) = mpsc::channel();
-        let handle = unsafe {
-            crate::coroutine::Builder::new()
-                .id(submit_worker)
-                .spawn(move || {
+        // Run `subscribe` on a dedicated thread instead of a scheduler worker.
+        // `Builder::id` is only a placement hint: with work stealing the
+        // coroutine can end up on the handle's shard worker, where the
+        // blocking hook would keep that worker from processing the
+        // completion. `spawn_local` runs the first resume (and therefore
+        // `subscribe`) on this thread and leaves the coroutine suspended for
+        // the shard worker to resume on completion.
+        let submitter = std::thread::spawn(move || {
+            let handle = unsafe {
+                crate::coroutine::Builder::new().spawn_local(move || {
                     let mut io = CoIo::new(file).unwrap();
                     let mut buf = [0u8; 4];
                     let res = io.read(&mut buf).map(|n| (n, buf));
                     let _ = result_tx.send(res);
                 })
-        }
-        .unwrap();
+            }
+            .unwrap();
+            handle.join().unwrap();
+        });
 
         let addr = addr_rx
             .recv_timeout(Duration::from_secs(5))
@@ -179,7 +172,7 @@ mod tests {
         }
         let observed = test_probe::WAIT_OBSERVED.load(Ordering::Acquire);
 
-        // Release the submitting worker so its guard can drop.
+        // Release the submitting thread so its guard can drop.
         let _ = release_tx.send(());
         test_probe::WATCH_ADDR.store(0, Ordering::Release);
         assert_eq!(
@@ -194,6 +187,6 @@ mod tests {
         assert_eq!(n, 4);
         assert_eq!(&buf[..n], b"test");
         test_probe::WAIT_OBSERVED.store(0, Ordering::Release);
-        handle.join().unwrap();
+        submitter.join().unwrap();
     }
 }

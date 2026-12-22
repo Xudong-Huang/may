@@ -142,29 +142,39 @@ mod tests {
         *AFTER_SUBMIT_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
 
         let (result_tx, result_rx) = mpsc::channel();
-        let handle = unsafe {
-            crate::coroutine::Builder::new().id(0).spawn(move || {
-                let io = CoIo::new(sock).unwrap();
-                let mut buf = [0u8; 4];
-                let res = {
-                    let mut reader = SocketRead::new(
-                        &io,
-                        &mut buf,
-                        #[cfg(feature = "io_timeout")]
-                        None,
-                    );
-                    // Put the request on worker 1's ring so worker 0, which is
-                    // running `subscribe`, is not the shard owner.
-                    Arc::get_mut(&mut reader.event_data)
-                        .expect("unique request")
-                        .shard = 1;
-                    yield_with_io(&reader, reader.is_coroutine);
-                    reader.done()
-                };
-                let _ = result_tx.send(res.map(|n| (n, buf)));
-            })
-        }
-        .unwrap();
+        // Run `subscribe` on a dedicated thread instead of a scheduler worker.
+        // `Builder::id` is only a placement hint: with work stealing the
+        // coroutine can end up on the shard worker, where the blocking hook
+        // would keep that worker from processing the completion. `spawn_local`
+        // runs the first resume (and therefore `subscribe`) on this thread and
+        // leaves the coroutine suspended for the shard worker to resume on
+        // completion.
+        let submitter = std::thread::spawn(move || {
+            let handle = unsafe {
+                crate::coroutine::Builder::new().spawn_local(move || {
+                    let io = CoIo::new(sock).unwrap();
+                    let mut buf = [0u8; 4];
+                    let res = {
+                        let mut reader = SocketRead::new(
+                            &io,
+                            &mut buf,
+                            #[cfg(feature = "io_timeout")]
+                            None,
+                        );
+                        // Put the request on worker 1's ring so the shard
+                        // owner is not the thread running `subscribe`.
+                        Arc::get_mut(&mut reader.event_data)
+                            .expect("unique request")
+                            .shard = 1;
+                        yield_with_io(&reader, reader.is_coroutine);
+                        reader.done()
+                    };
+                    let _ = result_tx.send(res.map(|n| (n, buf)));
+                })
+            }
+            .unwrap();
+            handle.join().unwrap();
+        });
 
         let addr = addr_rx
             .recv_timeout(Duration::from_secs(5))
@@ -179,7 +189,7 @@ mod tests {
         }
         let observed = test_probe::WAIT_OBSERVED.load(Ordering::Acquire);
 
-        // Release the submitting worker so its guard can drop.
+        // Release the submitting thread so its guard can drop.
         let _ = release_tx.send(());
         test_probe::WATCH_ADDR.store(0, Ordering::Release);
         assert_eq!(
@@ -194,7 +204,7 @@ mod tests {
         assert_eq!(n, 4);
         assert_eq!(&buf[..n], b"test");
         test_probe::WAIT_OBSERVED.store(0, Ordering::Release);
-        handle.join().unwrap();
+        submitter.join().unwrap();
         drop(peer);
     }
 }
