@@ -7,6 +7,7 @@ license = "MIT/Apache-2.0"
 repository = "https://github.com/Xudong-Huang/may.git"
 documentation = "https://docs.rs/may_queue"
 description = "May's internal queue library"
+readme = "README.md"
 keywords = ["queue", "mpsc", "spsc", "spmc", "mpmc"]
 categories = ["concurrency"]
 build = "build.rs"
