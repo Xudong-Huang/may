@@ -398,8 +398,7 @@ impl<T> Queue<T> {
                     // meanwhile). The `pop_index >= push_index` guard is a
                     // fast path: when the slot is already pushed,
                     // `rollback_head` would return `false` immediately.
-                    if pop_index >= push_index
-                        && self.rollback_head(head, new_head, pop_index + 1)
+                    if pop_index >= push_index && self.rollback_head(head, new_head, pop_index + 1)
                     {
                         return None;
                     }
