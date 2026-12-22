@@ -55,7 +55,7 @@ struct BlockNode<T> {
     data: [Slot<T>; BLOCK_SIZE],
     used: AtomicUsize,
     next: AtomicPtr<BlockNode<T>>,
-    start: AtomicUsize, // start index of the block
+    start: usize, // start index of the block, immutable after creation
 }
 
 /// we don't implement the block node Drop trait
@@ -84,7 +84,7 @@ impl<T> BlockNode<T> {
                 std::alloc::handle_alloc_error(layout);
             }
             ptr::addr_of_mut!((*ptr).used).write(AtomicUsize::new(BLOCK_SIZE));
-            ptr::addr_of_mut!((*ptr).start).write(AtomicUsize::new(index));
+            ptr::addr_of_mut!((*ptr).start).write(index);
             ptr
         }
     }
@@ -315,7 +315,7 @@ impl<T> Queue<T> {
                     // the block may be stale before the CAS, only deref it after success
                     let block_ptr = block;
                     let block = unsafe { &*block_ptr };
-                    let block_start = block.start.load(Ordering::Relaxed);
+                    let block_start = block.start;
                     let pop_index = block_start + id;
                     if id == BLOCK_MASK {
                         // If the last slot has not been pushed yet, roll the
@@ -392,7 +392,7 @@ impl<T> Queue<T> {
                     // the block may be stale before the CAS, only deref it after success
                     let block_ptr = block;
                     let block = unsafe { &*block_ptr };
-                    let block_start = block.start.load(Ordering::Relaxed);
+                    let block_start = block.start;
                     let pop_index = block_start + id;
                     if id == BLOCK_MASK {
                         // If the last slot has not been pushed yet, roll the
@@ -483,7 +483,7 @@ impl<T> Queue<T> {
                     // the block may be stale before the CAS, only deref it after success
                     let block_ptr = block;
                     let block = unsafe { &*block_ptr };
-                    let block_start = block.start.load(Ordering::Relaxed);
+                    let block_start = block.start;
                     let pop_index = block_start + id;
 
                     let end;
