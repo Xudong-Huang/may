@@ -13,6 +13,7 @@ This release adds Windows Unix domain sockets and regular-file `CoIo` support, d
 
 - add `may::os::windows::net::{UnixStream, UnixListener, SocketAddr}` for Windows Unix domain sockets (Windows 10 version 1803 or later), backed by overlapped `ConnectEx`/`AcceptEx` and IOCP with coroutine-aware connect/accept, `io_timeout`, `io_cancel`, `SplitIo`, and `AsRawSocket` conversions; Windows supports only stream sockets with pathname addresses, so there is no `UnixDatagram`, `pair()`, or abstract namespace
 - support regular files in Windows `CoIo`: disk handles are tracked as a sequential offset and each `OVERLAPPED` request carries it (pipes ignore it); end-of-file completions read as zero bytes, and `into_inner` syncs the handle's file pointer to the reached position; add regular-file tests and the `windows_file_read`/`windows_file_copy` examples
+- add an unbounded multi-producer, multi-consumer `mpmc` queue to `may_queue` (re-exported as `may::queue::mpmc`), with the default packed-pointer `legacy` backend and the `ring`-feature ring-index backend, a shared `Send + Sync` `Queue` (no split handles, like `crossbeam_queue::SegQueue`), `bulk_pop`, and approximate `len`/`is_empty`
 
 ### Changed
 

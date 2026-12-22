@@ -5,6 +5,100 @@ Branch: `queue-redesign`
 Latest queue code commit: `5309904`
 Latest docs/changelog commit: `6cebffe`
 
+## 2026-12-22 mpmc update
+
+`may_queue/src/mpmc` is split into `mpmc/mod.rs` (constants, `Default`,
+shared stable tests and nightly benches) plus two backends selected by the
+`ring` feature (`legacy` is the default):
+
+- `mpmc/legacy.rs` (default): packed-pointer head and tail, combining the
+  legacy `spmc` head and `mpsc` tail layouts. Both words pack
+  `(block | id)` with the `SWITCH` bit just above the slot id (blocks are
+  128-byte aligned), and `Head`/`Tail` each carry a separate `start` atomic
+  tracking the block's global start index so `len`/`is_empty` never
+  dereference a block loaded from a packed snapshot. `BlockNode` adds
+  `used: AtomicUsize` (initialized to `BLOCK_SIZE`) alongside `data`, `next`,
+  and `start`. `push` CASes the tail word, preallocates the next-next block
+  at slot 0 (with the last-slot `ensure_next_next` fallback), and publishes
+  the new block start and next block pointer while the switch bit is set
+  before marking the last slot ready. `pop`/`bulk_pop` wait for any head or
+  tail switch bit to clear, then CAS the head word to claim one slot or a
+  contiguous range within the head block up to the tail position, move the
+  head under the switch bit at the block boundary, wait for the slot `ready`
+  flag (`Release`/`Acquire`), and free the block when `mark_slots_read`
+  reaches zero. The last-slot consumer owns the head handoff; the consumer
+  that reads the last unread slot frees the block. `Drop` drains item-wise
+  and frees the remaining block chain from the head block. The accepted
+  provenance/pointer-ABA caveat of the legacy packed-pointer backends
+  remains (see "Findings" and "Rejected approaches").
+- `mpmc/ring.rs` (`cfg(feature = "ring")`): ring-index plus block-hint head
+  and tail. `Head` is one `CachePadded` region holding `index` (`0..SWITCH`,
+  top bit is the block-switch lock), a `block` hint, and a `has_next` hint;
+  `Tail` keeps `index` and `block` on separate cache lines like `mpsc::Tail`.
+  Masking off the switch bit always yields the logical next position (the
+  next block's start during a handoff), so empty checks and bulk range
+  claims do not wait for the switch to clear. Blocks use the same `used`
+  counter, `next` chain, `ensure_next_next` preallocation, ready flags, and
+  last-reader frees as the legacy backend. The ring wrap lands on a block
+  boundary and reuses the normal switch handoff; the theoretical
+  index-wrap ABA window is the same as the other ring backends (~2^31 pushes
+  on 32-bit, ~2^63 on 64-bit) and is documented in the module.
+- Both backends add a `has_next` head hint: when the head moves into a block,
+  the handoff winner records whether the tail is in a later block (all slots
+  of the new head block are already claimed). When set, `pop` and `bulk_pop`
+  skip loading the contended tail index (and, in legacy, the tail-switch
+  wait) until the head crosses the next block boundary. In legacy the hint
+  is computed from the underestimating `tail_index()` (conservative); in
+  ring it is `wrap_distance(new_index, tail_index) >= BLOCK_SIZE`. The hint
+  is stored before the head position store (`Release`), and a consumer that
+  pairs an old head position with a newer hint is harmless because the CAS
+  fails and the old block is fully claimed. This was the largest single
+  speedup on the multi-threaded benchmarks (see "mpmc performance").
+
+Public API: a shared `mpmc::Queue` (`push`, `pop`, `bulk_pop`, `len`,
+`is_empty`, all safe for concurrent use, `Send + Sync` for `T: Send`, and
+`Default`), like `crossbeam_queue::SegQueue`; there are no split
+`Sender`/`Receiver` handles and no `peek`/`peek_with` methods because
+producers and consumers share the head and tail directly.
+
+### mpmc performance
+
+Linux host (same host/config as spmc above; 3 alternating rounds of the multi
+benchmarks; crossbeam `SegQueue` rows are the same-binary controls; medians):
+
+Legacy backend:
+
+| Bench | Legacy | Crossbeam |
+|---|---:|---:|
+| `single_thread_test` | 17.2 ns | 23.4 ns |
+| `multi_1p1c_test` | 17.87 ms | 55.04 ms |
+| `multi_2p1c_test` | 24.45 ms | 50.68 ms |
+| `multi_1p2c_test` | 33.08 ms | 49.54 ms |
+| `multi_4p4c_test` | 14.25 ms | 31.71 ms |
+| `bulk_1p1c_bench` | 32.45 ms | — |
+| `bulk_4p4c_test` | 34.68 ms | — |
+
+Ring backend:
+
+| Bench | Ring | Crossbeam |
+|---|---:|---:|
+| `single_thread_test` | 17.6 ns | 23.2 ns |
+| `multi_1p1c_test` | 16.98 ms | 57.54 ms |
+| `multi_2p1c_test` | 30.50 ms | 50.39 ms |
+| `multi_1p2c_test` | 34.24 ms | 42.61 ms |
+| `multi_4p4c_test` | 14.70 ms | 47.93 ms |
+| `bulk_1p1c_bench` | 26.47 ms | — |
+| `bulk_4p4c_test` | 34.48 ms | — |
+
+The bulk benches and `single_thread_test` were measured in fewer rounds (bulk
+single round; single 2 rounds); crossbeam `4p4c` rows have high variance
+(±20-34 ms). The `has_next` hint produced the main gains on Linux: single
+rounds before it measured legacy 1p1c 36.9 ms, 2p1c 38.9 ms, 4p4c 39.2 ms and
+ring 1p1c 34.1 ms, 2p1c 42.3 ms, 4p4c 42.7 ms; `1p2c` stayed roughly flat
+(legacy 32.0 -> 33.1 ms, ring 33.1 -> 34.2 ms), where many-consumer head CAS
+and block `used` contention dominate. Both backends beat
+`crossbeam_queue::SegQueue` on every measured multi-threaded shape.
+
 ## 2026-12-21 update (`queue_refine`)
 
 `may_queue/src/mpsc` is split into `mpsc/mod.rs` (constants, split
@@ -545,6 +639,11 @@ intentionally changing public `BLOCK_SIZE`.
 7. **Minor docs**: `mpsc::Queue::len` doc could note approximate under
    concurrency like `spmc`/`spsc`; root `docs/` is excluded from published
    crate package.
+8. **mpmc**: both backends are implemented and tested (stable tests, Miri on
+   the ring backend and key legacy concurrent tests). Open: verify the
+   benchmark numbers on Windows; if many-consumer contention shows up,
+   consider replacing the shared block-level `used` fetch_sub with per-slot
+   read state; consider a `has_next`-aware `is_empty` fast path.
 
 ## Verification commands
 
@@ -573,6 +672,14 @@ cargo +nightly miri test -p may_queue --lib mpsc::test::multi_1p1c_test
 cargo +nightly miri test -p may_queue --lib mpsc::test::bulk_2p1c_test
 cargo +nightly bench -p may_queue -- spmc::test
 cargo +nightly bench -p may_queue -- mpsc::test
+cargo test -p may_queue --lib mpmc
+cargo test -p may_queue --lib --features ring mpmc
+cargo +nightly miri test -p may_queue --lib mpmc::tests::reuse_after_empty
+cargo +nightly miri test -p may_queue --lib mpmc::tests::multi_producer_consumer
+cargo +nightly miri test -p may_queue --lib mpmc::tests::multi_consumer_bulk_pop
+cargo +nightly miri test -p may_queue --lib --features ring mpmc
+cargo +nightly bench -p may_queue -- mpmc::test
+cargo +nightly bench -p may_queue --features ring -- mpmc::test
 ```
 
 Note: benchmark numbers fluctuate significantly on this machine; use multiple

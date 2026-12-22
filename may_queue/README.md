@@ -6,8 +6,9 @@
 Lock-free queues used by [may](https://github.com/Xudong-Huang/may).
 
 `may_queue` provides unbounded block-based queues with split `Sender`/`Receiver`
-handles, batch popping, and supporting synchronization primitives. It has no
-dependency on `may` itself and can be used standalone.
+handles (or a shared `Queue` for MPMC), batch popping, and supporting
+synchronization primitives. It has no dependency on `may` itself and can be
+used standalone.
 
 ## Queue types
 
@@ -16,6 +17,7 @@ dependency on `may` itself and can be used standalone.
 | [`spsc`](src/spsc.rs) | Single producer, single consumer | `Sender`, `Receiver` (not cloneable) | `Receiver::peek`/`peek_with`, `bulk_pop` |
 | [`mpsc`](src/mpsc/mod.rs) | Multi-producer, single consumer | Cloneable `Sender`, `!Sync` `Receiver` | `Receiver::peek`/`peek_with`, `bulk_pop` |
 | [`spmc`](src/spmc/mod.rs) | Single producer, multi-consumer | `!Sync` `Sender`, cloneable `Receiver` | `bulk_pop`; `Local`/`Steal` work-stealing run queues |
+| [`mpmc`](src/mpmc/mod.rs) | Multi-producer, multi-consumer | Shared `Queue` (no split handles) | `push`, `pop`, `bulk_pop`; `Send + Sync` for `T: Send` |
 | [`mpsc_list_v1`](src/mpsc_list_v1.rs) | Multi-producer, single consumer | `Sender`, `Receiver`, removable `Entry` | Linked list with `Entry::remove`, `Receiver::pop_if`, `peek_with` |
 | [`atomic_option`](src/atomic_option.rs) | — | — | Lock-free `AtomicOption<T>` slot (`some`, `store`, `take`, `swap`, `clear`) |
 
@@ -61,6 +63,25 @@ assert_eq!(rx2.pop(), Some(20));
 `Sender` is `!Sync` to enforce a single producer; `Receiver` is cloneable and
 supports concurrent `pop`/`bulk_pop`.
 
+### MPMC queue
+
+```rust
+use may_queue::mpmc;
+
+let q = mpmc::Queue::new();
+
+q.push(100);
+q.push(200);
+
+assert_eq!(q.pop(), Some(100));
+assert_eq!(q.pop(), Some(200));
+assert_eq!(q.pop(), None);
+```
+
+`Queue` is `Send` and `Sync` for `T: Send`, so producers and consumers can
+share it directly across threads (like `crossbeam_queue::SegQueue`); there are
+no split `Sender`/`Receiver` handles.
+
 ### Local run queues for work stealing
 
 ```rust
@@ -84,9 +105,9 @@ and used to steal tasks into another `Local`.
 
 ## Safety
 
-Prefer the split `Sender`/`Receiver` handles for safe concurrent use. The raw
-`Queue` types expose some single-producer/single-consumer operations as
-`unsafe fn` or keep the queue `!Sync`:
+For `spsc`/`mpsc`/`spmc`, prefer the split `Sender`/`Receiver` handles for safe
+concurrent use. The raw `Queue` types expose some single-producer/single-consumer
+operations as `unsafe fn` or keep the queue `!Sync`:
 
 - `spmc::Queue::push` is `unsafe` (single producer); use `Sender::push` or
   `Local::push_back`.
@@ -95,6 +116,10 @@ Prefer the split `Sender`/`Receiver` handles for safe concurrent use. The raw
 - `spsc::Queue` is `!Sync` and has no split handles of its own; use
   `spsc::channel()`/`Queue::split()`.
 
+`mpmc::Queue::push`/`pop`/`bulk_pop` are safe for concurrent producers and
+consumers; unlike `mpsc`/`spmc`, the raw `mpmc::Queue` has no single-producer
+or single-consumer restriction.
+
 `len`/`is_empty` are approximate under concurrency. See the crate and module
 documentation for the exact contracts.
 
@@ -102,15 +127,15 @@ documentation for the exact contracts.
 
 - `inner_cache` (default): cache producer-side block pointers in `spsc` queues
   to avoid reloading them on every push.
-- `ring`: use the ring-index plus block-hint `mpsc`/`spmc` backends instead of
-  the default packed-pointer `legacy` backends.
+- `ring`: use the ring-index plus block-hint `mpsc`/`spmc`/`mpmc` backends
+  instead of the default packed-pointer `legacy` backends.
 
-By default `mpsc` and `spmc` use the packed-pointer `legacy` backends on all
-targets (the fastest measured implementation). They pack a block pointer, slot
-id, and switch bit into one atomic word; the accepted provenance/pointer-ABA
-caveats are documented in the crate and module docs. The `ring` feature selects
-the ring-index backends, which only use `usize` atomics and avoid pointer
-packing.
+By default `mpsc`, `spmc`, and `mpmc` use the packed-pointer `legacy` backends
+on all targets (the fastest measured implementation). They pack a block
+pointer, slot id, and switch bit into one atomic word; the accepted
+provenance/pointer-ABA caveats are documented in the crate and module docs.
+The `ring` feature selects the ring-index backends, which only use `usize`
+atomics and avoid pointer packing.
 
 ## Testing
 
