@@ -320,23 +320,19 @@ impl<T> Queue<T> {
                     let block = unsafe { &*block_ptr };
                     let block_start = block.start;
                     let pop_index = block_start + id;
+                    // If the claimed slot has not been pushed yet (stale
+                    // tail snapshot or ABA), roll the claim back and report
+                    // empty; if the producer pushed it meanwhile, read it
+                    // below.
+                    if self.rollback_head(head, new_head, pop_index + 1) {
+                        return None;
+                    }
                     if id == BLOCK_MASK {
-                        // If the last slot has not been pushed yet, roll the
-                        // claim back and report empty.
-                        if self.rollback_head(head, new_head, pop_index + 1) {
-                            return None;
-                        }
-
                         let next = block.next.load(Ordering::Acquire);
                         self.head
                             .start
                             .store(block_start + BLOCK_SIZE, Ordering::Release);
                         self.head.ptr.store(next, Ordering::Release);
-                    } else if self.rollback_head(head, new_head, pop_index + 1) {
-                        // ABA/stale-snapshot race: we claimed a slot the
-                        // producer has not pushed yet. It was rolled back; if
-                        // the producer pushed it meanwhile, read it below.
-                        return None;
                     }
                     // get the data
                     let v = block.get(id);
@@ -397,26 +393,22 @@ impl<T> Queue<T> {
                     let block = unsafe { &*block_ptr };
                     let block_start = block.start;
                     let pop_index = block_start + id;
+                    // ABA/stale-snapshot race: roll back the speculative
+                    // claim (or read the slot below if the producer caught up
+                    // meanwhile). The `pop_index >= push_index` guard is a
+                    // fast path: when the slot is already pushed,
+                    // `rollback_head` would return `false` immediately.
+                    if pop_index >= push_index
+                        && self.rollback_head(head, new_head, pop_index + 1)
+                    {
+                        return None;
+                    }
                     if id == BLOCK_MASK {
-                        // If the last slot has not been pushed yet, roll the
-                        // claim back and report empty.
-                        if pop_index >= push_index
-                            && self.rollback_head(head, new_head, pop_index + 1)
-                        {
-                            return None;
-                        }
                         let next = block.next.load(Ordering::Acquire);
                         self.head
                             .start
                             .store(block_start + BLOCK_SIZE, Ordering::Release);
                         self.head.ptr.store(next, Ordering::Release);
-                    } else if pop_index >= push_index
-                        && self.rollback_head(head, new_head, pop_index + 1)
-                    {
-                        // ABA/stale-snapshot race: roll back the speculative
-                        // claim (or read the slot below if the producer caught
-                        // up meanwhile).
-                        return None;
                     }
 
                     // get the data
