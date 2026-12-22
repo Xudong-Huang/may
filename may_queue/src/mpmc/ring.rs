@@ -61,6 +61,10 @@ struct BlockNode<T> {
     /// Number of slots in this block that have not been read yet.
     used: AtomicUsize,
     next: AtomicPtr<BlockNode<T>>,
+    /// Preallocated block after `next`, installed by the last-slot producer
+    /// without touching the next block from the slot-0 producer. Any leftover
+    /// block is freed with this block.
+    spare: AtomicPtr<BlockNode<T>>,
 }
 
 /// we don't implement the block node Drop trait
@@ -204,9 +208,9 @@ impl<T> Queue<T> {
     pub fn new() -> Self {
         let init_block = BlockNode::new();
         let next_block = BlockNode::new();
-        unsafe { &*init_block }
-            .next
-            .store(next_block, Ordering::Relaxed);
+        unsafe {
+            (&*init_block).next.store(next_block, Ordering::Relaxed);
+        }
         Queue {
             head: CachePadded::new(Head {
                 index: AtomicUsize::new(0),
@@ -221,11 +225,27 @@ impl<T> Queue<T> {
         }
     }
 
-    /// Install the block after `next_block` if it is not there yet.
-    fn ensure_next_next(next_block: *mut BlockNode<T>) {
+    /// Free a block together with any preallocated spare block it still holds.
+    #[inline]
+    fn free_block(block_ptr: *mut BlockNode<T>) {
+        let spare = unsafe { (*block_ptr).spare.load(Ordering::Acquire) };
+        drop(unsafe { Box::from_raw(block_ptr) });
+        if !spare.is_null() {
+            drop(unsafe { Box::from_raw(spare) });
+        }
+    }
+
+    /// Install the block after `next_block`, reusing the preallocated spare
+    /// block from `block` when available.
+    fn install_next_next(block: &BlockNode<T>, next_block: *mut BlockNode<T>) {
         let next = unsafe { &*next_block };
         if next.next.load(Ordering::Acquire).is_null() {
-            let new_block = BlockNode::new();
+            let spare = block.spare.swap(ptr::null_mut(), Ordering::AcqRel);
+            let new_block = if spare.is_null() {
+                BlockNode::new()
+            } else {
+                spare
+            };
             if next
                 .next
                 .compare_exchange(
@@ -284,14 +304,30 @@ impl<T> Queue<T> {
                     if id == BLOCK_MASK {
                         let next_block = block.next_block();
                         // Fallback for a delayed slot-0 producer. Normally the
-                        // next-next block was already installed at slot 0.
-                        Self::ensure_next_next(next_block);
+                        // next-next block was already preallocated into
+                        // `block.spare` at slot 0.
+                        Self::install_next_next(block, next_block);
                         self.tail.block.store(next_block, Ordering::Relaxed);
                         self.tail.index.store(new_index, Ordering::Release);
                     } else if id == 0 {
                         // Preallocate the next-next block outside the boundary
                         // handoff, so the last-slot producer does no allocation.
-                        Self::ensure_next_next(block.next_block());
+                        // It is stored in this block rather than linked into
+                        // the next block: consumers can free the next block
+                        // while a delayed slot-0 producer is still running.
+                        let spare = BlockNode::new();
+                        if block
+                            .spare
+                            .compare_exchange(
+                                ptr::null_mut(),
+                                spare,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_err()
+                        {
+                            drop(unsafe { Box::from_raw(spare) });
+                        }
                     }
                     // set the data
                     block.set(id, v);
@@ -356,7 +392,7 @@ impl<T> Queue<T> {
                     // Wait for the producer to publish the value, then read it.
                     let v = block.get(id);
                     if block.mark_slots_read(1) {
-                        drop(unsafe { Box::from_raw(block_ptr) });
+                        Self::free_block(block_ptr);
                     }
                     return Some(v);
                 }
@@ -428,7 +464,7 @@ impl<T> Queue<T> {
                     }
                     let value = block.copy_to_bulk(head_index, len);
                     if block.mark_slots_read(len) {
-                        drop(unsafe { Box::from_raw(block_ptr) });
+                        Self::free_block(block_ptr);
                     }
                     return value;
                 }
@@ -479,7 +515,7 @@ impl<T> Drop for Queue<T> {
         let mut block = head;
         while !block.is_null() {
             let next = unsafe { (*block).next.load(Ordering::Acquire) };
-            drop(unsafe { Box::from_raw(block) });
+            Self::free_block(block);
             block = next;
         }
     }

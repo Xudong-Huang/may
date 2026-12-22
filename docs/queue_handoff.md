@@ -13,24 +13,35 @@ shared stable tests and nightly benches) plus two backends selected by the
 
 - `mpmc/legacy.rs` (default): packed-pointer head and tail, combining the
   legacy `spmc` head and `mpsc` tail layouts. Both words pack
-  `(block | id)` with the `SWITCH` bit just above the slot id (blocks are
-  128-byte aligned), and `Head`/`Tail` each carry a separate `start` atomic
+  `(block | id)` with the `SWITCH` bit just above the slot id and the head's
+  `HEAD_HAS_NEXT` bit above that (blocks are 256-byte aligned so those bits
+  are free), and `Head`/`Tail` each carry a separate `start` atomic
   tracking the block's global start index so `len`/`is_empty` never
   dereference a block loaded from a packed snapshot. `BlockNode` adds
   `used: AtomicUsize` (initialized to `BLOCK_SIZE`) alongside `data`, `next`,
-  and `start`. `push` CASes the tail word, preallocates the next-next block
-  at slot 0 (with the last-slot `ensure_next_next` fallback), and publishes
-  the new block start and next block pointer while the switch bit is set
-  before marking the last slot ready. `pop`/`bulk_pop` wait for any head or
+  `start`, and `spare: AtomicPtr<BlockNode<T>>`. `push` CASes the tail word;
+  the slot-0 producer allocates the next-next block into the current block's
+  `spare` slot (it never touches the next block), and the last-slot producer
+  moves `spare` into `next.next` (allocating a fallback if slot 0 was
+  delayed) before publishing the new block start and next block pointer while
+  the switch bit is set and marking the last slot ready. Any leftover
+  `spare` block is freed with its block. This spare indirection fixes a
+  use-after-free found with ASan in the concurrent `bulk_4p4c` bench:
+  consumers can claim past a stalled unpublished slot and free the next block
+  while a delayed slot-0 producer was still about to write `next.next`. A
+  first fix that removed slot-0 preallocation was correct but roughly 1.5-2x
+  slower on multi-producer benches because every block boundary allocated
+  while holding the tail switch. `pop`/`bulk_pop` wait for any head or
   tail switch bit to clear, then CAS the head word to claim one slot or a
   contiguous range within the head block up to the tail position, move the
   head under the switch bit at the block boundary, wait for the slot `ready`
   flag (`Release`/`Acquire`), and free the block when `mark_slots_read`
   reaches zero. The last-slot consumer owns the head handoff; the consumer
   that reads the last unread slot frees the block. `Drop` drains item-wise
-  and frees the remaining block chain from the head block. The accepted
-  provenance/pointer-ABA caveat of the legacy packed-pointer backends
-  remains (see "Findings" and "Rejected approaches").
+  and frees the remaining block chain from the head block (including any
+  leftover `spare` blocks). The accepted provenance/pointer-ABA caveat of
+  the legacy packed-pointer backends remains (see "Findings" and "Rejected
+  approaches").
 - `mpmc/ring.rs` (`cfg(feature = "ring")`): ring-index plus block-hint head
   and tail. `Head` is one `CachePadded` region holding `index` (`0..SWITCH`,
   top bit is the block-switch lock), a `block` hint, and a `has_next` hint;
@@ -38,7 +49,7 @@ shared stable tests and nightly benches) plus two backends selected by the
   Masking off the switch bit always yields the logical next position (the
   next block's start during a handoff), so empty checks and bulk range
   claims do not wait for the switch to clear. Blocks use the same `used`
-  counter, `next` chain, `ensure_next_next` preallocation, ready flags, and
+  counter, `next` chain, `spare`-based slot-0 preallocation, ready flags, and
   last-reader frees as the legacy backend. The ring wrap lands on a block
   boundary and reuses the normal switch handoff; the theoretical
   index-wrap ABA window is the same as the other ring backends (~2^31 pushes
@@ -48,12 +59,16 @@ shared stable tests and nightly benches) plus two backends selected by the
   of the new head block are already claimed). When set, `pop` and `bulk_pop`
   skip loading the contended tail index (and, in legacy, the tail-switch
   wait) until the head crosses the next block boundary. In legacy the hint
-  is computed from the underestimating `tail_index()` (conservative); in
-  ring it is `wrap_distance(new_index, tail_index) >= BLOCK_SIZE`. The hint
-  is stored before the head position store (`Release`), and a consumer that
-  pairs an old head position with a newer hint is harmless because the CAS
-  fails and the old block is fully claimed. This was the largest single
-  speedup on the multi-threaded benchmarks (see "mpmc performance").
+  is computed from the underestimating `tail_index()` (conservative) and is
+  encoded as a `HEAD_HAS_NEXT` bit in the packed head word (blocks are
+  256-byte aligned so the bit is free), so the hint and head position are
+  CASed together and a recycled block address cannot pair a stale hint with
+  a new block; in ring the hint is `wrap_distance(new_index, tail_index) >=
+  BLOCK_SIZE` stored in a `Head` field. The hint is stored before the head
+  position store (`Release`), and a consumer that pairs an old head position
+  with a newer hint is harmless because the CAS fails and the old block is
+  fully claimed. This was the largest single speedup on the multi-threaded
+  benchmarks (see "mpmc performance").
 
 Public API: a shared `mpmc::Queue` (`push`, `pop`, `bulk_pop`, `len`,
 `is_empty`, all safe for concurrent use, `Send + Sync` for `T: Send`, and
@@ -97,7 +112,10 @@ rounds before it measured legacy 1p1c 36.9 ms, 2p1c 38.9 ms, 4p4c 39.2 ms and
 ring 1p1c 34.1 ms, 2p1c 42.3 ms, 4p4c 42.7 ms; `1p2c` stayed roughly flat
 (legacy 32.0 -> 33.1 ms, ring 33.1 -> 34.2 ms), where many-consumer head CAS
 and block `used` contention dominate. Both backends beat
-`crossbeam_queue::SegQueue` on every measured multi-threaded shape.
+`crossbeam_queue::SegQueue` on every measured multi-threaded shape. After the
+legacy hint moved into the packed head word (256-byte-aligned blocks), a spot
+check measured single 17.0 ns, 1p1c 16.4 ms, 2p1c 25.3 ms, 1p2c 29.0 ms, and
+4p4c 14.8 ms, still ahead of the crossbeam controls.
 
 ## 2026-12-21 update (`queue_refine`)
 

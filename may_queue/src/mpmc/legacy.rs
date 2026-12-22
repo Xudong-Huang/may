@@ -3,10 +3,12 @@
 //! Both the head and the tail are single atomic words packing the block
 //! address in the upper bits, the slot id in the low
 //! [`BLOCK_SHIFT`](super::BLOCK_SHIFT) bits, and a switch lock in the bit just
-//! above the slot id (`BlockNode` is 128-byte aligned so that bit is free on
-//! every target). The tail switch is held while the last-slot producer moves
-//! the tail to the next block; the head switch is held while the last-slot
-//! consumer moves the head to the next block.
+//! above the slot id (`BlockNode` is 256-byte aligned so that bit and the
+//! head's has-next bit are free on every target). The tail switch is held
+//! while the last-slot producer moves the tail to the next block; the head
+//! switch is held while the last-slot consumer moves the head to the next
+//! block. The head word also carries a has-next flag, set when the head block
+//! is known to be fully claimed by producers.
 //!
 //! This is the fastest measured implementation (performance is the first
 //! priority), with the caveats documented in `docs/queue_handoff.md`:
@@ -35,13 +37,19 @@ use super::{BLOCK_MASK, BLOCK_SHIFT, BLOCK_SIZE};
 /// Bit just above the slot id in a packed position, used as the block-switch
 /// lock while the last-slot thread installs the next block.
 const SWITCH: usize = 1usize << BLOCK_SHIFT;
+/// Bit above `SWITCH` in the packed head, set when the current head block is
+/// known to be fully claimed by producers (the tail is in a later block). It
+/// travels in the packed head word so it cannot be paired with a recycled
+/// block address.
+const HEAD_HAS_NEXT: usize = 1usize << (BLOCK_SHIFT + 1);
 
-// `BlockNode` must be aligned enough for the low slot-id bits and the switch
-// bit of a block pointer to be free, and the switch bit must not overlap the
-// slot id.
+// `BlockNode` must be aligned enough for the low slot-id bits, the switch bit,
+// and the has-next bit of a block pointer to be free, and the switch bit must
+// not overlap the slot id.
 const _: () = assert!(BLOCK_SIZE <= std::mem::align_of::<BlockNode<()>>());
 const _: () = assert!(SWITCH > BLOCK_MASK);
-const _: () = assert!(SWITCH < std::mem::align_of::<BlockNode<()>>());
+const _: () = assert!(HEAD_HAS_NEXT > SWITCH);
+const _: () = assert!(HEAD_HAS_NEXT < std::mem::align_of::<BlockNode<()>>());
 
 /// A slot in a block.
 struct Slot<T> {
@@ -55,7 +63,7 @@ impl<T> RefUnwindSafe for Slot<T> {}
 /// a block node contains a bunch of items stored in a array
 /// this could make the malloc/free not that frequent, also
 /// the array could speed up list operations
-#[repr(align(128))]
+#[repr(align(256))]
 struct BlockNode<T> {
     data: [Slot<T>; BLOCK_SIZE],
     /// Number of slots in this block that have not been read yet.
@@ -63,6 +71,10 @@ struct BlockNode<T> {
     next: AtomicPtr<BlockNode<T>>,
     /// Global index of slot 0 in this block, immutable after creation.
     start: usize,
+    /// Preallocated block after `next`, installed by the last-slot producer
+    /// without touching the next block from the slot-0 producer. Any leftover
+    /// block is freed with this block.
+    spare: AtomicPtr<BlockNode<T>>,
 }
 
 /// we don't implement the block node Drop trait
@@ -148,7 +160,10 @@ impl<T> BlockNode<T> {
 #[inline]
 fn unpack<T>(ptr: *mut BlockNode<T>) -> (*mut BlockNode<T>, usize) {
     let index = ptr.addr() & BLOCK_MASK;
-    (ptr.map_addr(|a| a & !(BLOCK_MASK | SWITCH)), index)
+    (
+        ptr.map_addr(|a| a & !(BLOCK_MASK | SWITCH | HEAD_HAS_NEXT)),
+        index,
+    )
 }
 
 #[inline]
@@ -156,8 +171,15 @@ fn pack<T>(ptr: *const BlockNode<T>, index: usize) -> *mut BlockNode<T> {
     ptr.cast_mut().map_addr(|a| a | index)
 }
 
+/// Add the packed head flags (`HEAD_HAS_NEXT`) to a freshly packed position.
+#[inline]
+fn with_head_flags<T>(ptr: *mut BlockNode<T>, flags: usize) -> *mut BlockNode<T> {
+    ptr.map_addr(|a| a | (flags & HEAD_HAS_NEXT))
+}
+
 /// Consumer position. `ptr` is the packed `(block | id)` word with `SWITCH`
-/// set while a consumer moves to the next block; `start` tracks the global
+/// set while a consumer moves to the next block and `HEAD_HAS_NEXT` set when
+/// the head block is fully claimed by producers; `start` tracks the global
 /// start index of the head block so `len`/`is_empty` can compute the pop index
 /// without dereferencing a block snapshot.
 #[derive(Debug)]
@@ -167,11 +189,6 @@ struct Head<T> {
 
     /// Global index of slot 0 in the head block.
     start: AtomicUsize,
-
-    /// Non-zero when the current head block is known to be fully claimed by
-    /// producers (the tail is in a later block), so `pop` can skip loading the
-    /// contended tail position to check for emptiness.
-    has_next: AtomicUsize,
 }
 
 /// Producer position. `ptr` is the packed `(block | id)` word with `SWITCH`
@@ -217,14 +234,13 @@ impl<T> Queue<T> {
     pub fn new() -> Self {
         let init_block = BlockNode::new(0);
         let next_block = BlockNode::new(BLOCK_SIZE);
-        unsafe { &*init_block }
-            .next
-            .store(next_block, Ordering::Relaxed);
+        unsafe {
+            (&*init_block).next.store(next_block, Ordering::Relaxed);
+        }
         Queue {
             head: CachePadded::new(Head {
                 ptr: AtomicPtr::new(pack(init_block, 0)),
                 start: AtomicUsize::new(0),
-                has_next: AtomicUsize::new(0),
             }),
             tail: CachePadded::new(Tail {
                 ptr: AtomicPtr::new(pack(init_block, 0)),
@@ -234,11 +250,27 @@ impl<T> Queue<T> {
         }
     }
 
-    /// Install the block after `next_block` if it is not there yet.
-    fn ensure_next_next(next_block: *mut BlockNode<T>) {
+    /// Free a block together with any preallocated spare block it still holds.
+    #[inline]
+    fn free_block(block_ptr: *mut BlockNode<T>) {
+        let spare = unsafe { (*block_ptr).spare.load(Ordering::Acquire) };
+        drop(unsafe { Box::from_raw(block_ptr) });
+        if !spare.is_null() {
+            drop(unsafe { Box::from_raw(spare) });
+        }
+    }
+
+    /// Install the block after `next_block`, reusing the preallocated spare
+    /// block from `block` when available.
+    fn install_next_next(block: &BlockNode<T>, next_block: *mut BlockNode<T>) {
         let next = unsafe { &*next_block };
         if next.next.load(Ordering::Acquire).is_null() {
-            let new_block = BlockNode::new(next.start + BLOCK_SIZE);
+            let spare = block.spare.swap(ptr::null_mut(), Ordering::AcqRel);
+            let new_block = if spare.is_null() {
+                BlockNode::new(block.start + 2 * BLOCK_SIZE)
+            } else {
+                spare
+            };
             if next
                 .next
                 .compare_exchange(
@@ -291,8 +323,9 @@ impl<T> Queue<T> {
                     if id == BLOCK_MASK {
                         let next_block = block.next_block();
                         // Fallback for a delayed slot-0 producer. Normally the
-                        // next-next block was already installed at slot 0.
-                        Self::ensure_next_next(next_block);
+                        // next-next block was already preallocated into
+                        // `block.spare` at slot 0.
+                        Self::install_next_next(block, next_block);
                         // Publish the new block start while the switch bit is
                         // still set: other producers spin on the switch, so no
                         // one can fill `next_block` and publish a newer start
@@ -304,7 +337,22 @@ impl<T> Queue<T> {
                     } else if id == 0 {
                         // Preallocate the next-next block outside the boundary
                         // handoff, so the last-slot producer does no allocation.
-                        Self::ensure_next_next(block.next_block());
+                        // It is stored in this block rather than linked into
+                        // the next block: consumers can free the next block
+                        // while a delayed slot-0 producer is still running.
+                        let spare = BlockNode::new(block.start + 2 * BLOCK_SIZE);
+                        if block
+                            .spare
+                            .compare_exchange(
+                                ptr::null_mut(),
+                                spare,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_err()
+                        {
+                            drop(unsafe { Box::from_raw(spare) });
+                        }
                     }
                     // set the data
                     block.set(id, v);
@@ -330,7 +378,8 @@ impl<T> Queue<T> {
                 head = self.head.ptr.load(Ordering::Acquire);
                 continue;
             }
-            if self.head.has_next.load(Ordering::Relaxed) == 0 {
+            let flags = head.addr() & HEAD_HAS_NEXT;
+            if flags == 0 {
                 let tail = self.tail.ptr.load(Ordering::Acquire);
                 if tail.addr() & SWITCH != 0 {
                     // A producer has claimed the last slot of the tail block
@@ -347,7 +396,7 @@ impl<T> Queue<T> {
 
             let (block_ptr, id) = unpack(head);
             let new_head = if id < BLOCK_MASK {
-                pack(block_ptr, id + 1)
+                with_head_flags(pack(block_ptr, id + 1), flags)
             } else {
                 head.map_addr(|a| a | SWITCH)
             };
@@ -371,17 +420,18 @@ impl<T> Queue<T> {
                         let next_block = block.next_block();
                         let next_start = block.start + BLOCK_SIZE;
                         let tail_index = self.tail_index();
-                        let has_next = tail_index >= next_start + BLOCK_SIZE;
-                        self.head
-                            .has_next
-                            .store(has_next as usize, Ordering::Relaxed);
+                        let next_has_next = tail_index >= next_start + BLOCK_SIZE;
                         self.head.start.store(next_start, Ordering::Release);
-                        self.head.ptr.store(next_block, Ordering::Release);
+                        let next_head = with_head_flags(
+                            next_block,
+                            if next_has_next { HEAD_HAS_NEXT } else { 0 },
+                        );
+                        self.head.ptr.store(next_head, Ordering::Release);
                     }
                     // Wait for the producer to publish the value, then read it.
                     let v = block.get(id);
                     if block.mark_slots_read(1) {
-                        drop(unsafe { Box::from_raw(block_ptr) });
+                        Self::free_block(block_ptr);
                     }
                     return Some(v);
                 }
@@ -413,8 +463,9 @@ impl<T> Queue<T> {
                 continue;
             }
 
+            let flags = head.addr() & HEAD_HAS_NEXT;
             let (head_block_ptr, id) = unpack(head);
-            let end_id = if self.head.has_next.load(Ordering::Relaxed) != 0 {
+            let end_id = if flags != 0 {
                 BLOCK_SIZE
             } else {
                 let tail = self.tail.ptr.load(Ordering::Acquire);
@@ -439,7 +490,7 @@ impl<T> Queue<T> {
             let new_head = if crossing {
                 head.map_addr(|a| a | SWITCH)
             } else {
-                pack(head_block_ptr, end_id)
+                with_head_flags(pack(head_block_ptr, end_id), flags)
             };
 
             // Even if ABA happens because a freed block's address is reused
@@ -461,16 +512,17 @@ impl<T> Queue<T> {
                         let next_block = block.next_block();
                         let next_start = block.start + BLOCK_SIZE;
                         let tail_index = self.tail_index();
-                        let has_next = tail_index >= next_start + BLOCK_SIZE;
-                        self.head
-                            .has_next
-                            .store(has_next as usize, Ordering::Relaxed);
+                        let next_has_next = tail_index >= next_start + BLOCK_SIZE;
                         self.head.start.store(next_start, Ordering::Release);
-                        self.head.ptr.store(next_block, Ordering::Release);
+                        let next_head = with_head_flags(
+                            next_block,
+                            if next_has_next { HEAD_HAS_NEXT } else { 0 },
+                        );
+                        self.head.ptr.store(next_head, Ordering::Release);
                     }
                     let value = block.copy_to_bulk(id, len);
                     if block.mark_slots_read(len) {
-                        drop(unsafe { Box::from_raw(head_block_ptr) });
+                        Self::free_block(head_block_ptr);
                     }
                     return value;
                 }
@@ -555,7 +607,7 @@ impl<T> Drop for Queue<T> {
         let mut block = block;
         while !block.is_null() {
             let next = unsafe { (*block).next.load(Ordering::Acquire) };
-            drop(unsafe { Box::from_raw(block) });
+            Self::free_block(block);
             block = next;
         }
     }

@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Add an `mpmc` module: an unbounded multi-producer, multi-consumer block queue exposed as a shared `Queue` (`Send + Sync` for `T: Send`, no split handles, like `crossbeam_queue::SegQueue`) with `push`, `pop`, `bulk_pop`, and approximate `len`/`is_empty`; slots carry a ready flag so consumers wait for claimed values, and blocks are freed by the consumer that reads their last slot
 - Add both `mpmc` backends selected by the `ring` feature: the default packed-pointer `legacy` backend (packed head/tail words with a switch bit and separate block-start atomics so `len`/`is_empty` never dereference a block snapshot, with the documented provenance/ABA caveat) and the `ring` backend (ring-index plus block-hint positions, `usize` atomics only, Miri-clean, with index-wrap tests)
-- Add a `has_next` head hint to `mpmc` so `pop`/`bulk_pop` skip loading the contended tail index when the head block is known to be fully claimed by producers
+- Add a `has_next` head hint to `mpmc` so `pop`/`bulk_pop` skip loading the contended tail index when the head block is known to be fully claimed by producers; the ring backend keeps it in `Head`, while the legacy backend encodes it in a spare bit of the 256-byte-aligned packed head word so it cannot be paired with a recycled block address
+- Preallocate the `mpmc` next-next block in a per-block `spare` slot consumed by the last-slot producer, avoiding a use-after-free when consumers free the next block while a delayed slot-0 producer is still installing it
 - Add stable `mpmc` tests for boundaries, interleaved push/pop, reuse after empty, bulk popping, drop accounting, multi-producer/multi-consumer stress, concurrent bulk pop, and `len` bounds, plus nightly `mpmc` benchmarks with crossbeam `SegQueue` controls and an `mpmc` small-stack block allocation regression test
 
 ## [0.3.1] - 2026-12-22
