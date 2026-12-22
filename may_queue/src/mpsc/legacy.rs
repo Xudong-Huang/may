@@ -78,7 +78,7 @@ impl<T> BlockNode<T> {
     /// slots), and any non-zero field is written through a raw pointer, so
     /// no `BlockNode` value ever exists on the stack. Blocks are freed with
     /// `Box::from_raw`, which pairs with the global allocator used here.
-    fn new_box(start: usize) -> *mut BlockNode<T> {
+    fn new(start: usize) -> *mut BlockNode<T> {
         unsafe {
             let layout = std::alloc::Layout::new::<BlockNode<T>>();
             let ptr = std::alloc::alloc_zeroed(layout).cast::<BlockNode<T>>();
@@ -139,13 +139,12 @@ impl<T> BlockNode<T> {
         (*data.value.get()).assume_init_ref()
     }
 
+    /// Return the next block. `push` installs `next` before a block can be
+    /// filled or consumed, so the pointer is always non-null.
     #[inline]
-    fn wait_next_block(&self) -> *mut BlockNode<T> {
-        let mut next: *mut BlockNode<T> = self.next.load(Ordering::Acquire);
-        while next.is_null() {
-            std::hint::spin_loop();
-            next = self.next.load(Ordering::Acquire);
-        }
+    fn next_block(&self) -> *mut BlockNode<T> {
+        let next = self.next.load(Ordering::Acquire);
+        debug_assert!(!next.is_null());
         next
     }
 
@@ -221,11 +220,6 @@ pub struct Queue<T> {
     // use for pop
     head: Head<T>,
 
-    // Used to delay the drop of the old block by one block, so a producer
-    // that finished the previous block's last slot can still read its `next`
-    // and `start` fields while the consumer advances.
-    old_block: AtomicPtr<BlockNode<T>>,
-
     /// Indicates that dropping a `Queue<T>` may drop values of type `T`.
     _marker: PhantomData<T>,
 }
@@ -233,14 +227,14 @@ pub struct Queue<T> {
 unsafe impl<T: Send> Send for Queue<T> {}
 unsafe impl<T: Send> Sync for Queue<T> {}
 
-// The old_block field prevents deriving RefUnwindSafe.
+// The atomic fields contain `UnsafeCell`; `T` is never exposed via `&self`.
 impl<T> std::panic::RefUnwindSafe for Queue<T> {}
 
 impl<T> Queue<T> {
     /// create an mpsc queue
     pub fn new() -> Self {
-        let init_block = BlockNode::new_box(0);
-        let next_block = BlockNode::new_box(BLOCK_SIZE);
+        let init_block = BlockNode::new(0);
+        let next_block = BlockNode::new(BLOCK_SIZE);
         unsafe { &*init_block }
             .next
             .store(next_block, Ordering::Relaxed);
@@ -250,8 +244,27 @@ impl<T> Queue<T> {
                 ptr: AtomicPtr::new(init_block),
                 block_start: AtomicUsize::new(0),
             }),
-            old_block: AtomicPtr::new(ptr::null_mut()),
             _marker: PhantomData,
+        }
+    }
+
+    /// Install the block after `next_block` if it is not there yet.
+    fn ensure_next_next(next_block: *mut BlockNode<T>) {
+        let next = unsafe { &*next_block };
+        if next.next.load(Ordering::Acquire).is_null() {
+            let new_block = BlockNode::new(next.start + BLOCK_SIZE);
+            if next
+                .next
+                .compare_exchange(
+                    ptr::null_mut(),
+                    new_block,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                drop(unsafe { Box::from_raw(new_block) });
+            }
         }
     }
 
@@ -293,17 +306,14 @@ impl<T> Queue<T> {
                     // slot: the consumer may advance past this block as soon
                     // as the last slot is visible.
                     let next_start = block.start + BLOCK_SIZE;
-                    // set the data
-                    block.set(id, v);
-                    // the block may be released here by the consumer,
-                    // so we need to use old_block to delay the drop
+                    // The next-next block must be installed before this slot
+                    // is published, so a consumer that advances to the next
+                    // block cannot free it while this producer still reads it.
                     if id == BLOCK_MASK {
-                        let new_block = BlockNode::new_box(next_start + BLOCK_SIZE);
-                        let next_block = block.wait_next_block();
-                        // install the next-next block
-                        unsafe { &*next_block }
-                            .next
-                            .store(new_block, Ordering::Release);
+                        let next_block = block.next_block();
+                        // Fallback for a delayed slot-0 producer. Normally the
+                        // next-next block was already installed at slot 0.
+                        Self::ensure_next_next(next_block);
                         // Publish the new block start while the switch bit is
                         // still set: other producers spin on the switch, so no
                         // one can fill `next_block` and publish a newer start
@@ -312,7 +322,13 @@ impl<T> Queue<T> {
                         // instead of an RMW on the hot tail cache line.
                         self.tail.block_start.store(next_start, Ordering::Release);
                         self.tail.ptr.store(next_block, Ordering::Release);
+                    } else if id == 0 {
+                        // Preallocate the next-next block outside the boundary
+                        // handoff, so the last-slot producer does no allocation.
+                        Self::ensure_next_next(block.next_block());
                     }
+                    // set the data
+                    block.set(id, v);
                     return;
                 }
                 Err(old) => {
@@ -369,12 +385,9 @@ impl<T> Queue<T> {
         self.head.index.store(pop_index + 1, Ordering::Release);
 
         if id == BLOCK_MASK {
-            // we need to delay the drop of the block to let the push's
-            // `wait_next_block` and `start` read complete
-            self.swap_and_free_old_block(head_ptr);
-
-            let next_block = head.wait_next_block();
+            let next_block = head.next_block();
             self.head.block.store(next_block, Ordering::Relaxed);
+            drop(unsafe { Box::from_raw(head_ptr) });
         }
 
         Some(data)
@@ -417,10 +430,9 @@ impl<T> Queue<T> {
 
         // free the old block node
         if new_index & BLOCK_MASK == 0 {
-            self.swap_and_free_old_block(head_ptr);
-
-            let next_block = head.wait_next_block();
+            let next_block = head.next_block();
             self.head.block.store(next_block, Ordering::Relaxed);
+            drop(unsafe { Box::from_raw(head_ptr) });
         }
 
         value
@@ -464,10 +476,9 @@ impl<T> Queue<T> {
 
         // free the old block node
         if new_index & BLOCK_MASK == 0 {
-            self.swap_and_free_old_block(head_ptr);
-
-            let next_block = head.wait_next_block();
+            let next_block = head.next_block();
             self.head.block.store(next_block, Ordering::Relaxed);
+            drop(unsafe { Box::from_raw(head_ptr) });
         }
 
         value
@@ -511,16 +522,6 @@ impl<T> Queue<T> {
         let head = unsafe { &*self.head.block.unsync_load() };
         Some(unsafe { head.peek(pop_index & BLOCK_MASK) })
     }
-
-    /// free the previously consumed block and keep `block` alive until the next call,
-    /// so that a concurrent push can still read its `next` and `start` fields
-    #[inline]
-    fn swap_and_free_old_block(&self, block: *mut BlockNode<T>) {
-        let old = self.old_block.swap(block, Ordering::Relaxed);
-        if !old.is_null() {
-            drop(unsafe { Box::from_raw(old) });
-        }
-    }
 }
 
 impl<T> Drop for Queue<T> {
@@ -540,8 +541,11 @@ impl<T> Drop for Queue<T> {
 
         let next_block = unsafe { &*block }.next.load(Ordering::Acquire);
         assert!(!next_block.is_null());
+        let next_next = unsafe { &*next_block }.next.load(Ordering::Acquire);
         let _unused_block = unsafe { Box::from_raw(block) };
         let _unused_block = unsafe { Box::from_raw(next_block) };
-        self.swap_and_free_old_block(ptr::null_mut());
+        if !next_next.is_null() {
+            let _unused_block = unsafe { Box::from_raw(next_next) };
+        }
     }
 }

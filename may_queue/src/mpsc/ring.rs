@@ -76,7 +76,7 @@ impl<T> BlockNode<T> {
     /// slots), and any non-zero field is written through a raw pointer, so
     /// no `BlockNode` value ever exists on the stack. Blocks are freed with
     /// `Box::from_raw`, which pairs with the global allocator used here.
-    fn new_box() -> *mut BlockNode<T> {
+    fn new() -> *mut BlockNode<T> {
         unsafe {
             let layout = std::alloc::Layout::new::<BlockNode<T>>();
             let ptr = std::alloc::alloc_zeroed(layout).cast::<BlockNode<T>>();
@@ -217,8 +217,8 @@ impl<T> std::panic::RefUnwindSafe for Queue<T> {}
 impl<T> Queue<T> {
     /// create an mpsc queue
     pub fn new() -> Self {
-        let init_block = BlockNode::new_box();
-        let next_block = BlockNode::new_box();
+        let init_block = BlockNode::new();
+        let next_block = BlockNode::new();
         unsafe { &*init_block }
             .next
             .store(next_block, Ordering::Relaxed);
@@ -236,7 +236,7 @@ impl<T> Queue<T> {
     fn ensure_next_next(next_block: *mut BlockNode<T>) {
         let next = unsafe { &*next_block };
         if next.next.load(Ordering::Acquire).is_null() {
-            let new_block = BlockNode::new_box();
+            let new_block = BlockNode::new();
             if next
                 .next
                 .compare_exchange(

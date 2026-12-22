@@ -12,8 +12,14 @@ Latest docs/changelog commit: `6cebffe`
 two backends selected by pointer width:
 
 - `mpsc/legacy.rs` (`cfg(target_pointer_width = "64")`): the original 0.2.0
-  packed-pointer tail algorithm, including the `old_block` one-block delayed
-  reclamation and `wait_next_block`. A separate `Tail::block_start` atomic
+  packed-pointer tail algorithm. The next-next block is preallocated via
+  `ensure_next_next` at slot 0 (with a last-slot fallback), so the
+  block-boundary handoff performs no allocation and `next` is always installed
+  before a block is filled or consumed; `wait_next_block` is replaced by a
+  non-spinning `next_block` load, the last slot is published after the
+  next-next install, completed blocks are freed immediately at block
+  boundaries (`old_block` removed), and `Drop` frees the extra prefetched
+  block. A separate `Tail::block_start` atomic
   publishes the current tail block's start index (stored after the tail
   pointer store at a block handoff), so `push_index` — and therefore safe
   `len`/`is_empty`/`peek` from any thread — never dereferences a stale
