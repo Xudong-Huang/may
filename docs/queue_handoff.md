@@ -11,13 +11,23 @@ Latest docs/changelog commit: `6cebffe`
 shared stable tests and nightly benches) plus two backends selected by the
 `ring` feature (`legacy` is the default):
 
-- `mpmc/legacy.rs` (default): packed-pointer head and tail, combining the
-  legacy `spmc` head and `mpsc` tail layouts. Both words pack
-  `(block | id)` with the `SWITCH` bit just above the slot id and the head's
-  `HEAD_HAS_NEXT` bit above that (blocks are 256-byte aligned so those bits
-  are free), and `Head`/`Tail` each carry a separate `start` atomic
+- `mpmc/legacy.rs` (default): ring-index + block-hint head (like the ring
+  backend) and packed-pointer tail. The tail packs `(block | id)` with the
+  `SWITCH` bit just above the slot id (blocks are 128-byte aligned so that
+  bit is free), and `Head`/`Tail` each carry a separate `start` atomic
   tracking the block's global start index so `len`/`is_empty` never
-  dereference a block loaded from a packed snapshot. `BlockNode` adds
+  dereference a block loaded from the tail snapshot or head block hint.
+  `Head` CASes a ring `index` (`0..HEAD_HAS_NEXT`, with `HEAD_SWITCH` and
+  `HEAD_HAS_NEXT` flags in the top two bits) plus a `block` hint; the
+  ring-index head fixes a crash found in the long-running `mpmc_stress`
+  example after `93bc370`: a stale packed `(block, id)` head word could
+  match a recycled block address and let a `pop`/`bulk_pop` snapshot computed
+  against an old tail claim slots past the current tail, so the head
+  overtook the tail and crossed into a block whose `next` pointer was not
+  installed yet (null dereference) or read slots before producers published
+  them. The tail's packed-pointer ABA remains benign on hardware (a matching
+  stale tail CAS still claims the current tail position's next push slot),
+  with the accepted provenance/Miri caveat. `BlockNode` adds
   `used: AtomicUsize` (initialized to `BLOCK_SIZE`) alongside `data`, `next`,
   `start`, and `spare: AtomicPtr<BlockNode<T>>`. `push` CASes the tail word;
   the slot-0 producer allocates the next-next block into the current block's
@@ -32,16 +42,17 @@ shared stable tests and nightly benches) plus two backends selected by the
   first fix that removed slot-0 preallocation was correct but roughly 1.5-2x
   slower on multi-producer benches because every block boundary allocated
   while holding the tail switch. `pop`/`bulk_pop` wait for any head or
-  tail switch bit to clear, then CAS the head word to claim one slot or a
+  tail switch bit to clear, then CAS the head index to claim one slot or a
   contiguous range within the head block up to the tail position, move the
   head under the switch bit at the block boundary, wait for the slot `ready`
   flag (`Release`/`Acquire`), and free the block when `mark_slots_read`
   reaches zero. The last-slot consumer owns the head handoff; the consumer
   that reads the last unread slot frees the block. `Drop` drains item-wise
   and frees the remaining block chain from the head block (including any
-  leftover `spare` blocks). The accepted provenance/pointer-ABA caveat of
-  the legacy packed-pointer backends remains (see "Findings" and "Rejected
-  approaches").
+  leftover `spare` blocks). The head ring wraps at `HEAD_HAS_NEXT` (~2^62
+  pushes on 64-bit, ~2^30 on 32-bit), the same theoretical stalled-thread ABA
+  window as the ring backend; the accepted tail provenance/pointer-ABA caveat
+  remains (see "Findings" and "Rejected approaches").
 - `mpmc/ring.rs` (`cfg(feature = "ring")`): ring-index plus block-hint head
   and tail. `Head` is one `CachePadded` region holding `index` (`0..SWITCH`,
   top bit is the block-switch lock), a `block` hint, and a `has_next` hint;

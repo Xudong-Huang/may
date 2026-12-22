@@ -1,24 +1,28 @@
-//! Original packed-pointer mpmc backend, used by default.
+//! Packed-pointer tail mpmc backend, used by default.
 //!
-//! Both the head and the tail are single atomic words packing the block
-//! address in the upper bits, the slot id in the low
-//! [`BLOCK_SHIFT`](super::BLOCK_SHIFT) bits, and a switch lock in the bit just
-//! above the slot id (`BlockNode` is 256-byte aligned so that bit and the
-//! head's has-next bit are free on every target). The tail switch is held
-//! while the last-slot producer moves the tail to the next block; the head
+//! The tail is a single atomic word packing the block address in the upper
+//! bits, the slot id in the low [`BLOCK_SHIFT`](super::BLOCK_SHIFT) bits, and a
+//! switch lock in the bit just above the slot id (`BlockNode` is 128-byte
+//! aligned so that bit is free on every target). The tail switch is held while
+//! the last-slot producer moves the tail to the next block. A recycled block
+//! address can make a stalled producer's tail CAS match a reused address plus
+//! the same slot id, but that CAS still claims the current tail position's
+//! next push slot, so it is benign on hardware; strict Rust provenance (Miri)
+//! flags the pointer dance after block reuse.
+//!
+//! The head is a ring index (kept in `0..HEAD_HAS_NEXT`) plus a block hint.
+//! Only the scalar index is CASed, so a recycled block address cannot make a
+//! stalled consumer's CAS match a newer block and let the head overtake the
+//! tail (which could move the head across a block boundary before that block's
+//! `next` pointer is installed). The index wraps at `HEAD_HAS_NEXT` (~2^62
+//! pushes on 64-bit, ~2^30 on 32-bit), the same theoretical stalled-thread ABA
+//! window as the ring backend. The head word also carries a has-next flag, set
+//! when the head block is known to be fully claimed by producers. The head
 //! switch is held while the last-slot consumer moves the head to the next
-//! block. The head word also carries a has-next flag, set when the head block
-//! is known to be fully claimed by producers.
+//! block.
 //!
-//! This is the fastest measured implementation (performance is the first
-//! priority), with the caveats documented in `docs/queue_handoff.md`:
-//!
-//! * A recycled block address can make a stalled thread's CAS match a reused
-//!   address plus the same slot id. Hardware still CASes the full packed
-//!   `(block, id)` word, but strict Rust provenance (Miri) flags the pointer
-//!   dance after block reuse.
-//! * `len`/`is_empty` use separate block-start atomics and never dereference a
-//!   block pointer loaded from the packed positions.
+//! `len`/`is_empty` use separate block-start atomics and never dereference a
+//! block pointer loaded from the packed tail or the head block hint.
 
 use crossbeam_utils::{Backoff, CachePadded};
 use smallvec::SmallVec;
@@ -34,22 +38,28 @@ use std::sync::atomic::Ordering;
 
 use super::{BLOCK_MASK, BLOCK_SHIFT, BLOCK_SIZE};
 
-/// Bit just above the slot id in a packed position, used as the block-switch
-/// lock while the last-slot thread installs the next block.
+/// Bit just above the slot id in the packed tail, used as the block-switch
+/// lock while the last-slot producer installs the next block.
 const SWITCH: usize = 1usize << BLOCK_SHIFT;
-/// Bit above `SWITCH` in the packed head, set when the current head block is
-/// known to be fully claimed by producers (the tail is in a later block). It
-/// travels in the packed head word so it cannot be paired with a recycled
-/// block address.
-const HEAD_HAS_NEXT: usize = 1usize << (BLOCK_SHIFT + 1);
+/// Top bit of the head index word, held while the last-slot consumer moves the
+/// head to the next block.
+const HEAD_SWITCH: usize = 1usize << (usize::BITS - 1);
+/// Bit below `HEAD_SWITCH`, set when the current head block is known to be
+/// fully claimed by producers (the tail is in a later block). It travels in
+/// the head index word so it is CASed together with the head position.
+const HEAD_HAS_NEXT: usize = 1usize << (usize::BITS - 2);
+/// Mask for the ring index stored in the low bits of the head word.
+const HEAD_INDEX_MASK: usize = HEAD_HAS_NEXT - 1;
 
-// `BlockNode` must be aligned enough for the low slot-id bits, the switch bit,
-// and the has-next bit of a block pointer to be free, and the switch bit must
-// not overlap the slot id.
+// `BlockNode` must be aligned enough for the low slot-id bits and the switch
+// bit of a packed tail block pointer to be free, and the switch bit must not
+// overlap the slot id.
 const _: () = assert!(BLOCK_SIZE <= std::mem::align_of::<BlockNode<()>>());
 const _: () = assert!(SWITCH > BLOCK_MASK);
-const _: () = assert!(HEAD_HAS_NEXT > SWITCH);
-const _: () = assert!(HEAD_HAS_NEXT < std::mem::align_of::<BlockNode<()>>());
+const _: () = assert!(SWITCH < std::mem::align_of::<BlockNode<()>>());
+// The head ring size must be a multiple of `BLOCK_SIZE` so a head wrap lands
+// on a block boundary and reuses the normal block-switch handoff.
+const _: () = assert!(HEAD_HAS_NEXT >= BLOCK_SIZE);
 
 /// A slot in a block.
 struct Slot<T> {
@@ -63,7 +73,7 @@ impl<T> RefUnwindSafe for Slot<T> {}
 /// a block node contains a bunch of items stored in a array
 /// this could make the malloc/free not that frequent, also
 /// the array could speed up list operations
-#[repr(align(256))]
+#[repr(align(128))]
 struct BlockNode<T> {
     data: [Slot<T>; BLOCK_SIZE],
     /// Number of slots in this block that have not been read yet.
@@ -160,10 +170,7 @@ impl<T> BlockNode<T> {
 #[inline]
 fn unpack<T>(ptr: *mut BlockNode<T>) -> (*mut BlockNode<T>, usize) {
     let index = ptr.addr() & BLOCK_MASK;
-    (
-        ptr.map_addr(|a| a & !(BLOCK_MASK | SWITCH | HEAD_HAS_NEXT)),
-        index,
-    )
+    (ptr.map_addr(|a| a & !(BLOCK_MASK | SWITCH)), index)
 }
 
 #[inline]
@@ -171,21 +178,19 @@ fn pack<T>(ptr: *const BlockNode<T>, index: usize) -> *mut BlockNode<T> {
     ptr.cast_mut().map_addr(|a| a | index)
 }
 
-/// Add the packed head flags (`HEAD_HAS_NEXT`) to a freshly packed position.
-#[inline]
-fn with_head_flags<T>(ptr: *mut BlockNode<T>, flags: usize) -> *mut BlockNode<T> {
-    ptr.map_addr(|a| a | (flags & HEAD_HAS_NEXT))
-}
-
-/// Consumer position. `ptr` is the packed `(block | id)` word with `SWITCH`
-/// set while a consumer moves to the next block and `HEAD_HAS_NEXT` set when
-/// the head block is fully claimed by producers; `start` tracks the global
-/// start index of the head block so `len`/`is_empty` can compute the pop index
-/// without dereferencing a block snapshot.
+/// Consumer position. `index` is a ring counter in `0..HEAD_HAS_NEXT` with
+/// `HEAD_SWITCH` set while a consumer moves to the next block and
+/// `HEAD_HAS_NEXT` set when the head block is fully claimed by producers;
+/// `block` is a hint pointing to the block containing `index`, updated under
+/// the switch bit; `start` tracks the global start index of the head block so
+/// `len`/`is_empty` can compute the pop index without dereferencing a block.
 #[derive(Debug)]
 struct Head<T> {
-    /// Global index of the next pop, packed with the block pointer.
-    ptr: AtomicPtr<BlockNode<T>>,
+    /// Ring index of the next pop (top bits are the switch and has-next flags).
+    index: AtomicUsize,
+
+    /// Block containing the next pop.
+    block: AtomicPtr<BlockNode<T>>,
 
     /// Global index of slot 0 in the head block.
     start: AtomicUsize,
@@ -239,7 +244,8 @@ impl<T> Queue<T> {
         }
         Queue {
             head: CachePadded::new(Head {
-                ptr: AtomicPtr::new(pack(init_block, 0)),
+                index: AtomicUsize::new(0),
+                block: AtomicPtr::new(init_block),
                 start: AtomicUsize::new(0),
             }),
             tail: CachePadded::new(Tail {
@@ -369,16 +375,19 @@ impl<T> Queue<T> {
     /// pop from the queue, if it's empty return None
     pub fn pop(&self) -> Option<T> {
         let backoff = Backoff::new();
-        let mut head = self.head.ptr.load(Ordering::Acquire);
+        let mut head = self.head.index.load(Ordering::Acquire);
 
         loop {
-            if head.addr() & SWITCH != 0 {
+            if head & HEAD_SWITCH != 0 {
                 // Another consumer is moving the head to the next block.
                 backoff.snooze();
-                head = self.head.ptr.load(Ordering::Acquire);
+                head = self.head.index.load(Ordering::Acquire);
                 continue;
             }
-            let flags = head.addr() & HEAD_HAS_NEXT;
+            let flags = head & HEAD_HAS_NEXT;
+            let head_index = head & HEAD_INDEX_MASK;
+            let id = head_index & BLOCK_MASK;
+            let block_ptr = self.head.block.load(Ordering::Acquire);
             if flags == 0 {
                 let tail = self.tail.ptr.load(Ordering::Acquire);
                 if tail.addr() & SWITCH != 0 {
@@ -386,29 +395,24 @@ impl<T> Queue<T> {
                     // and is moving the tail to the next block; wait until the
                     // tail position is exact.
                     backoff.snooze();
-                    head = self.head.ptr.load(Ordering::Acquire);
+                    head = self.head.index.load(Ordering::Acquire);
                     continue;
                 }
-                if head == tail {
+                if pack(block_ptr, id) == tail {
                     return None;
                 }
             }
 
-            let (block_ptr, id) = unpack(head);
+            let new_index = (head_index + 1) & HEAD_INDEX_MASK;
             let new_head = if id < BLOCK_MASK {
-                with_head_flags(pack(block_ptr, id + 1), flags)
+                new_index | flags
             } else {
-                head.map_addr(|a| a | SWITCH)
+                new_index | HEAD_SWITCH
             };
 
-            // Even if ABA happens because a freed block's address is reused
-            // for a later block at the same slot id, the CAS is still safe:
-            // the packed word fully encodes the claimed (block address, slot
-            // id), so a successful CAS moves the head from that exact position
-            // to the next one and `block_ptr`/`id` still name the current head
-            // block and slot. Strict provenance tools (Miri) may still flag
-            // the recycled pointer; see the module docs.
-            match self.head.ptr.compare_exchange_weak(
+            // Only the scalar ring index is CASed, so a recycled block address
+            // cannot make a stale snapshot match a newer block.
+            match self.head.index.compare_exchange_weak(
                 head,
                 new_head,
                 Ordering::AcqRel,
@@ -422,11 +426,10 @@ impl<T> Queue<T> {
                         let tail_index = self.tail_index();
                         let next_has_next = tail_index >= next_start + BLOCK_SIZE;
                         self.head.start.store(next_start, Ordering::Release);
-                        let next_head = with_head_flags(
-                            next_block,
-                            if next_has_next { HEAD_HAS_NEXT } else { 0 },
-                        );
-                        self.head.ptr.store(next_head, Ordering::Release);
+                        self.head.block.store(next_block, Ordering::Relaxed);
+                        let next_head = (next_start & HEAD_INDEX_MASK)
+                            | if next_has_next { HEAD_HAS_NEXT } else { 0 };
+                        self.head.index.store(next_head, Ordering::Release);
                     }
                     // Wait for the producer to publish the value, then read it.
                     let v = block.get(id);
@@ -454,24 +457,26 @@ impl<T> Queue<T> {
     /// producer(s) that reserved the current block's slots publish them.
     pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         let backoff = Backoff::new();
-        let mut head = self.head.ptr.load(Ordering::Acquire);
+        let mut head = self.head.index.load(Ordering::Acquire);
 
         loop {
-            if head.addr() & SWITCH != 0 {
+            if head & HEAD_SWITCH != 0 {
                 backoff.snooze();
-                head = self.head.ptr.load(Ordering::Acquire);
+                head = self.head.index.load(Ordering::Acquire);
                 continue;
             }
 
-            let flags = head.addr() & HEAD_HAS_NEXT;
-            let (head_block_ptr, id) = unpack(head);
+            let flags = head & HEAD_HAS_NEXT;
+            let head_index = head & HEAD_INDEX_MASK;
+            let id = head_index & BLOCK_MASK;
+            let head_block_ptr = self.head.block.load(Ordering::Acquire);
             let end_id = if flags != 0 {
                 BLOCK_SIZE
             } else {
                 let tail = self.tail.ptr.load(Ordering::Acquire);
                 if tail.addr() & SWITCH != 0 {
                     backoff.snooze();
-                    head = self.head.ptr.load(Ordering::Acquire);
+                    head = self.head.index.load(Ordering::Acquire);
                     continue;
                 }
                 let (tail_block_ptr, tail_id) = unpack(tail);
@@ -487,20 +492,16 @@ impl<T> Queue<T> {
 
             let len = end_id - id;
             let crossing = end_id == BLOCK_SIZE;
+            let new_index = (head_index + len) & HEAD_INDEX_MASK;
             let new_head = if crossing {
-                head.map_addr(|a| a | SWITCH)
+                new_index | HEAD_SWITCH
             } else {
-                with_head_flags(pack(head_block_ptr, end_id), flags)
+                new_index | flags
             };
 
-            // Even if ABA happens because a freed block's address is reused
-            // for a later block at the same slot id, the CAS is still safe:
-            // the packed word fully encodes the claimed (block address, slot
-            // id), so a successful CAS moves the head from that exact position
-            // to the next one and `head_block_ptr`/`id` still name the current
-            // head block and slot. Strict provenance tools (Miri) may still
-            // flag the recycled pointer; see the module docs.
-            match self.head.ptr.compare_exchange_weak(
+            // Only the scalar ring index is CASed, so a recycled block address
+            // cannot make a stale snapshot match a newer block.
+            match self.head.index.compare_exchange_weak(
                 head,
                 new_head,
                 Ordering::AcqRel,
@@ -514,11 +515,10 @@ impl<T> Queue<T> {
                         let tail_index = self.tail_index();
                         let next_has_next = tail_index >= next_start + BLOCK_SIZE;
                         self.head.start.store(next_start, Ordering::Release);
-                        let next_head = with_head_flags(
-                            next_block,
-                            if next_has_next { HEAD_HAS_NEXT } else { 0 },
-                        );
-                        self.head.ptr.store(next_head, Ordering::Release);
+                        self.head.block.store(next_block, Ordering::Relaxed);
+                        let next_head = (next_start & HEAD_INDEX_MASK)
+                            | if next_has_next { HEAD_HAS_NEXT } else { 0 };
+                        self.head.index.store(next_head, Ordering::Release);
                     }
                     let value = block.copy_to_bulk(id, len);
                     if block.mark_slots_read(len) {
@@ -534,25 +534,23 @@ impl<T> Queue<T> {
         }
     }
 
-    /// Compute the global pop index without dereferencing a block loaded from
-    /// the packed head.
+    /// Compute the global pop index without dereferencing a block.
     ///
-    /// `start` is loaded before the packed head. A block handoff stores the
-    /// next block's start before publishing the new head, so a reader can only
-    /// pair an older start with a newer head (an underestimate) or the next
-    /// start with the switch bit set (the next pop position).
+    /// `start` is loaded before the head index. A block handoff stores the
+    /// next block's start before publishing the new head index, so a reader can
+    /// only pair an older start with a newer head (an underestimate) or the
+    /// next start with the switch bit set (the next pop position).
     #[inline]
     fn head_index(&self) -> usize {
         let start = self.head.start.load(Ordering::Acquire);
-        let head = self.head.ptr.load(Ordering::Acquire);
-        let addr = head.addr();
+        let head = self.head.index.load(Ordering::Acquire);
         // While the switch bit is set a consumer has claimed the rest of the
         // block; the next pop position is the next block's start, already in
         // `start` (an older `start` snapshot just underestimates).
-        let id = if addr & SWITCH != 0 {
+        let id = if head & HEAD_SWITCH != 0 {
             0
         } else {
-            addr & BLOCK_MASK
+            head & BLOCK_MASK
         };
         start + id
     }
@@ -599,12 +597,16 @@ impl<T> Drop for Queue<T> {
         // overflow a small coroutine stack. pop() moves one T at a time.
         while self.pop().is_some() {}
 
-        let head = self.head.ptr.load(Ordering::Acquire);
+        let head = self.head.index.load(Ordering::Acquire);
+        let head_block = self.head.block.load(Ordering::Acquire);
         let tail = self.tail.ptr.load(Ordering::Acquire);
-        assert_eq!(head, tail);
+        let (tail_block, tail_id) = unpack(tail);
+        assert_eq!(head & HEAD_SWITCH, 0);
+        assert_eq!(tail.addr() & SWITCH, 0);
+        assert_eq!(head & BLOCK_MASK, tail_id);
+        assert!(ptr::eq(head_block, tail_block));
 
-        let (block, _id) = unpack(head);
-        let mut block = block;
+        let mut block = head_block;
         while !block.is_null() {
             let next = unsafe { (*block).next.load(Ordering::Acquire) };
             Self::free_block(block);
