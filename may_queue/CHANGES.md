@@ -10,13 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Add an `spmc` concurrent `len`/`is_empty` test while a producer pushes and a consumer pops
+- Add a `ring` feature to select the ring-index `mpsc`/`spmc` backends; the packed-pointer `legacy` backends are now used by default on all targets
 
 ### Changed
 
-- Use the original packed-pointer `spmc` head algorithm on 64-bit targets (the fastest measured implementation), keeping the ring-index plus block-hint implementation on other targets; both backends expose the same public API, and safe `len`/`is_empty` read a separate head block-start atomic so they never dereference a stale head block snapshot
+- Use the original packed-pointer `spmc` head algorithm by default (the fastest measured implementation), with the ring-index plus block-hint implementation available behind the `ring` feature; both backends expose the same public API, and safe `len`/`is_empty` read a separate head block-start atomic so they never dereference a stale head block snapshot
 - Roll back speculative `spmc` claims of not-yet-pushed slots with a CAS in `pop`/`local_pop`/`bulk_pop` (shared `Queue::rollback_head` helper) instead of waiting for a producer, so a missing producer no longer hangs; `bulk_pop` retries with fresh snapshots, and `local_pop` no longer skips a slot by advancing `tail.index` or asserts on the stale-snapshot/ABA race
-- On the 64-bit (packed-pointer) `mpsc` backend, preallocate the next-next block from the slot-0 producer via `ensure_next_next` (with a last-slot fallback), publish the slot value after the next-next install, replace the consumer's `wait_next_block` spin loop with a non-spinning `next_block` load, free completed blocks immediately at block boundaries (removing `old_block`), and free the extra prefetched block in `Drop`
-- Store the 64-bit `spmc` `BlockNode::start` as a plain `usize` instead of an atomic, since it is immutable after creation and only read after a successful head CAS
+- On the packed-pointer `mpsc` backend, preallocate the next-next block from the slot-0 producer via `ensure_next_next` (with a last-slot fallback), publish the slot value after the next-next install, replace the consumer's `wait_next_block` spin loop with a non-spinning `next_block` load, free completed blocks immediately at block boundaries (removing `old_block`), and free the extra prefetched block in `Drop`
+- Store the packed-pointer `spmc` `BlockNode::start` as a plain `usize` instead of an atomic, since it is immutable after creation and only read after a successful head CAS
+- Use the bit just above the slot id as the packed-pointer `mpsc`/`spmc` switch flag and align blocks to twice `BLOCK_SIZE`, replacing the 64-bit-only top bit so the legacy backends also build on 32-bit targets
+- Increase the `spmc` block size to 64 (`BLOCK_SHIFT = 6`) and make the `mpsc`/`spmc` block-size constants (`BLOCK_SIZE`, `BLOCK_MASK`, `BLOCK_SHIFT`) private
 
 ## [0.3.0] - 2026-12-21
 

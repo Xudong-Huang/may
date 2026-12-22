@@ -1,4 +1,4 @@
-//! Index + block-hint mpsc backend used on non-64-bit targets.
+//! Index + block-hint mpsc backend, used with the `ring` feature.
 //!
 //! The tail position is a ring index in `0..TAIL_SWITCH` plus a block hint;
 //! only the scalar index is CASed, so a recycled block address cannot cause

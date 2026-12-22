@@ -1,8 +1,9 @@
-//! Original packed-pointer spmc backend used on 64-bit targets.
+//! Original packed-pointer spmc backend, used by default.
 //!
 //! The head is a single atomic word packing the block address in the upper
-//! bits and the slot id in the low [`BLOCK_SHIFT`](super::BLOCK_SHIFT) bits
-//! (`BlockNode` is 32-byte aligned). The top pointer bit is a switch lock held
+//! bits, the slot id in the low [`BLOCK_SHIFT`](super::BLOCK_SHIFT) bits, and
+//! a switch lock in the bit just above the slot id (`BlockNode` is 128-byte
+//! aligned so that bit is free on every target). The switch lock is held
 //! while a consumer moves the head to the next block.
 //!
 //! This is the fastest measured implementation (performance is the first
@@ -30,16 +31,18 @@ use std::panic::RefUnwindSafe;
 use std::ptr;
 use std::sync::atomic::Ordering;
 
-use super::{BLOCK_MASK, BLOCK_SIZE};
+use super::{BLOCK_MASK, BLOCK_SHIFT, BLOCK_SIZE};
 
-/// Top bit of the packed head, used as the block-switch lock while the
-/// last-slot consumer installs the next block.
-const HEAD_SWITCH: usize = 1usize << 63;
+/// Bit just above the slot id in the packed head, used as the block-switch
+/// lock while the last-slot consumer installs the next block.
+const HEAD_SWITCH: usize = 1usize << BLOCK_SHIFT;
 
-// `BlockNode` must be aligned enough for the low slot-id bits of a block
-// pointer to be free, and the switch bit must not overlap the id.
+// `BlockNode` must be aligned enough for the low slot-id bits and the switch
+// bit of a block pointer to be free, and the switch bit must not overlap the
+// slot id.
 const _: () = assert!(BLOCK_SIZE <= std::mem::align_of::<BlockNode<()>>());
-const _: () = assert!(HEAD_SWITCH > BLOCK_SIZE);
+const _: () = assert!(HEAD_SWITCH > BLOCK_MASK);
+const _: () = assert!(HEAD_SWITCH < std::mem::align_of::<BlockNode<()>>());
 
 /// A slot in a block.
 struct Slot<T> {
@@ -50,7 +53,7 @@ struct Slot<T> {
 /// a block node contains a bunch of items stored in a array
 /// this could make the malloc/free not that frequent, also
 /// the array could speed up list operations
-#[repr(align(32))]
+#[repr(align(128))]
 struct BlockNode<T> {
     data: [Slot<T>; BLOCK_SIZE],
     used: AtomicUsize,
@@ -129,7 +132,7 @@ impl<T> BlockNode<T> {
 #[inline]
 fn unpack<T>(ptr: *mut BlockNode<T>) -> (*mut BlockNode<T>, usize) {
     let index = ptr.addr() & BLOCK_MASK;
-    (ptr.map_addr(|a| a & !BLOCK_MASK), index)
+    (ptr.map_addr(|a| a & !(BLOCK_MASK | HEAD_SWITCH)), index)
 }
 
 #[inline]

@@ -1,9 +1,10 @@
-//! Original packed-pointer mpsc backend used on 64-bit targets.
+//! Original packed-pointer mpsc backend, used by default.
 //!
 //! The tail is a single atomic word packing the block address in the upper
-//! bits and the slot id in the low [`BLOCK_SHIFT`](super::BLOCK_SHIFT) bits
-//! (`BlockNode` is 64-byte aligned). The top pointer bit is a switch lock held
-//! while the last-slot producer moves the tail to the next block.
+//! bits, the slot id in the low [`BLOCK_SHIFT`](super::BLOCK_SHIFT) bits, and
+//! a switch lock in the bit just above the slot id (`BlockNode` is
+//! 128-byte aligned so that bit is free on every target). The switch lock is
+//! held while the last-slot producer moves the tail to the next block.
 //!
 //! This is the fastest measured implementation (performance is the first
 //! priority), with the caveats documented in `docs/queue_handoff.md`:
@@ -29,16 +30,18 @@ use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::Ordering;
 
-use super::{BLOCK_MASK, BLOCK_SIZE};
+use super::{BLOCK_MASK, BLOCK_SHIFT, BLOCK_SIZE};
 
-/// Top bit of the packed tail, used as the block-switch lock while the
-/// last-slot producer installs the next block.
-const TAIL_SWITCH: usize = 1usize << 63;
+/// Bit just above the slot id in the packed tail, used as the block-switch
+/// lock while the last-slot producer installs the next block.
+const TAIL_SWITCH: usize = 1usize << BLOCK_SHIFT;
 
-// `BlockNode` must be aligned enough for the low slot-id bits of a block
-// pointer to be free, and the switch bit must not overlap the id.
+// `BlockNode` must be aligned enough for the low slot-id bits and the switch
+// bit of a block pointer to be free, and the switch bit must not overlap the
+// slot id.
 const _: () = assert!(BLOCK_SIZE <= std::mem::align_of::<BlockNode<()>>());
-const _: () = assert!(TAIL_SWITCH > BLOCK_SIZE);
+const _: () = assert!(TAIL_SWITCH > BLOCK_MASK);
+const _: () = assert!(TAIL_SWITCH < std::mem::align_of::<BlockNode<()>>());
 
 /// A slot in a block.
 struct Slot<T> {
@@ -52,7 +55,7 @@ impl<T> std::panic::RefUnwindSafe for Slot<T> {}
 /// a block node contains a bunch of items stored in a array
 /// this could make the malloc/free not that frequent, also
 /// the array could speed up list operations
-#[repr(align(64))]
+#[repr(align(128))]
 struct BlockNode<T> {
     data: [Slot<T>; BLOCK_SIZE],
     next: AtomicPtr<BlockNode<T>>,
@@ -166,7 +169,7 @@ fn bulk_end(start: usize, end: usize) -> usize {
 #[inline]
 fn unpack<T>(ptr: *mut BlockNode<T>) -> (*mut BlockNode<T>, usize) {
     let index = ptr.addr() & BLOCK_MASK;
-    (ptr.map_addr(|a| a & !BLOCK_MASK), index)
+    (ptr.map_addr(|a| a & !(BLOCK_MASK | TAIL_SWITCH)), index)
 }
 
 #[inline]

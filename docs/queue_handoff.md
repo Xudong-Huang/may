@@ -9,9 +9,9 @@ Latest docs/changelog commit: `6cebffe`
 
 `may_queue/src/mpsc` is split into `mpsc/mod.rs` (constants, split
 `Sender`/`Receiver`/`channel`, shared stable tests and nightly benches) plus
-two backends selected by pointer width:
+two backends selected by the `ring` feature (`legacy` is the default):
 
-- `mpsc/legacy.rs` (`cfg(target_pointer_width = "64")`): the original 0.2.0
+- `mpsc/legacy.rs` (default): the original 0.2.0
   packed-pointer tail algorithm. The next-next block is preallocated via
   `ensure_next_next` at slot 0 (with a last-slot fallback), so the
   block-boundary handoff performs no allocation and `next` is always installed
@@ -30,10 +30,10 @@ two backends selected by pointer width:
   position is the next block's start). The accepted provenance/tail-ABA
   caveats of the original algorithm remain (see the "Findings" and "Rejected
   approaches" sections below).
-- `mpsc/ring.rs` (`cfg(not(target_pointer_width = "64"))`): the ring-index +
-  block-hint algorithm described below, unchanged. Its wrap-specific tests
-  (`index_wrap`, `drop_drops_every_value_once_across_wrap`) now live under
-  `mpsc::ring::tests` and only compile on non-64-bit targets.
+- `mpsc/ring.rs` (`cfg(feature = "ring")`): the ring-index + block-hint
+  algorithm described below, unchanged. Its wrap-specific tests (`index_wrap`,
+  `drop_drops_every_value_once_across_wrap`) live under `mpsc::ring::tests`
+  and compile with the `ring` feature.
 
 The tail block-start atomic was added because the current public API exposes
 safe `len`/`is_empty`; the original `push_index` dereferenced the tail block
@@ -51,11 +51,14 @@ intentionally revisited.
 
 `may_queue/src/spmc` is split into `spmc/mod.rs` (constants, split
 `Sender`/`Receiver`/`channel`, `Local`/`Steal`, shared stable tests and nightly
-benches) plus two backends selected by pointer width:
+benches) plus two backends selected by the `ring` feature (`legacy` is the
+default):
 
-- `spmc/legacy.rs` (`cfg(target_pointer_width = "64")`): the original 0.2.0
+- `spmc/legacy.rs` (default): the original 0.2.0
   packed-pointer head algorithm. `Head` packs `(block | id)` into one atomic
-  word with bit 63 as the block-switch lock, and adds a separate `Head::start`
+  word with the bit just above the slot id (`BLOCK_SHIFT`) as the
+  block-switch lock (blocks are aligned to twice `BLOCK_SIZE`), and adds a
+  separate `Head::start`
   atomic tracking the current head block's start index. `start` is stored
   (Release) before the packed head store at a block handoff, so `head_index`
   (used by safe `len`/`is_empty`) never dereferences a block loaded from the
@@ -79,10 +82,9 @@ benches) plus two backends selected by pointer width:
   follows; rollback progress depends on speculative claimants ahead resuming
   (or the producer advancing `tail.index`). `Queue::push` remains `unsafe`
   (single producer); `pop`/`bulk_pop` remain safe multi-consumer methods.
-- `spmc/ring.rs` (`cfg(not(target_pointer_width = "64"))`): the ring-index +
-  block-hint algorithm described below, unchanged. Its wrap-specific test
-  (`index_wrap`) now lives under `spmc::ring::tests` and only compiles on
-  non-64-bit targets.
+- `spmc/ring.rs` (`cfg(feature = "ring")`): the ring-index + block-hint
+  algorithm described below, unchanged. Its wrap-specific test (`index_wrap`)
+  lives under `spmc::ring::tests` and compiles with the `ring` feature.
 
 Shared stable tests add `len_never_exceeds_pushes` (concurrent safe
 `len`/`is_empty` observer while a producer pushes and a consumer pops).
@@ -133,7 +135,10 @@ Decisions already made by the user:
   24.50 ms, Windows 22.1 vs 30.9 ms); current is faster on single and `1p1c`,
   and on Windows `bulk_pop` (18.4 -> 9.4 ms; Linux bulk tied). `may` itself
   uses `local_pop`/`bulk_pop`/steal, not concurrent public `pop`.
-- Keep `spmc::BLOCK_SHIFT = 5` (`BLOCK_SIZE = 32`). Do not increase it for perf.
+- Use `spmc::BLOCK_SHIFT = 6` (`BLOCK_SIZE = 64`, blocks 128-byte aligned for
+  the low switch bit). Measured faster than shift 5 on single/1p1c/1p2c/bulk;
+  shift 7 was mixed (slightly faster single/1p1c, slower/noisier 1p2c/bulk)
+  and doubles the inline `bulk_pop` `SmallVec` stack footprint.
 - `may_queue` has breaking changes here; next release should be `0.3.0`
   (currently still `0.2.0` in `may_queue/Cargo.toml`, and root `Cargo.toml`
   pins `may_queue = { version = "0.2", path = "may_queue" }`).

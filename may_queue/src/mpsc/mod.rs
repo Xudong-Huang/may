@@ -1,29 +1,29 @@
 //! An unbounded multi-producer, single-consumer queue and channel.
 //!
-//! Two backends are selected by pointer width:
+//! Two backends are available, selected by the `ring` feature:
 //!
-//! * 64-bit targets use the original packed-pointer tail algorithm
+//! * By default, all targets use the original packed-pointer tail algorithm
 //!   (`legacy`), the fastest measured implementation. The tail packs a block
-//!   pointer and slot id into one atomic word; a stalled producer can observe
-//!   pointer ABA if a freed block address is reused at the same slot id.
-//!   Hardware behaves correctly because the packed word encodes the full
-//!   position, while strict-provenance tools such as Miri may report the
+//!   pointer, slot id, and switch bit into one atomic word; a stalled producer
+//!   can observe pointer ABA if a freed block address is reused at the same
+//!   slot id. Hardware behaves correctly because the packed word encodes the
+//!   full position, while strict-provenance tools such as Miri may report the
 //!   recycled pointer. `len`/`is_empty`/`peek` use a separate block-start
 //!   atomic and never dereference a block loaded from the packed tail.
-//! * Other targets use the ring-index plus block-hint algorithm (`ring`),
-//!   which only needs `usize` atomics and avoids pointer packing. Its index
-//!   wraps every ~2^31 pushes on 32-bit; a thread stalled across a full cycle
-//!   could revisit a block pointer, the same theoretical ABA window crossbeam
-//!   accepts on its `usize` fallback.
+//! * With the `ring` feature, the ring-index plus block-hint algorithm
+//!   (`ring`) is used instead. It only needs `usize` atomics and avoids pointer
+//!   packing. Its index wraps every ~2^31 pushes on 32-bit; a thread stalled
+//!   across a full cycle could revisit a block pointer, the same theoretical
+//!   ABA window crossbeam accepts on its `usize` fallback.
 
-#[cfg(target_pointer_width = "64")]
+#[cfg(not(feature = "ring"))]
 mod legacy;
-#[cfg(not(target_pointer_width = "64"))]
+#[cfg(feature = "ring")]
 mod ring;
 
-#[cfg(target_pointer_width = "64")]
+#[cfg(not(feature = "ring"))]
 pub use legacy::Queue;
-#[cfg(not(target_pointer_width = "64"))]
+#[cfg(feature = "ring")]
 pub use ring::Queue;
 
 use smallvec::SmallVec;
@@ -33,11 +33,11 @@ use std::fmt;
 use std::sync::Arc;
 
 /// Number of slots in each block.
-pub const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
+const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
 /// Mask for the slot offset within a block.
-pub const BLOCK_MASK: usize = BLOCK_SIZE - 1;
+const BLOCK_MASK: usize = BLOCK_SIZE - 1;
 /// Log2 of [`BLOCK_SIZE`].
-pub const BLOCK_SHIFT: usize = 6;
+const BLOCK_SHIFT: usize = 6;
 
 /// The producing half of a split [`Queue`]. It is cloneable, `Send`, and
 /// `Sync` for `T: Send`, so multiple producers can share it and push safely.

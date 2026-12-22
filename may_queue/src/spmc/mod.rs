@@ -1,31 +1,31 @@
 //! An unbounded single-producer, multi-consumer queue, channel, and local run
 //! queue handles.
 //!
-//! Two backends are selected by pointer width:
+//! Two backends are available, selected by the `ring` feature:
 //!
-//! * 64-bit targets use the original packed-pointer head algorithm (`legacy`),
-//!   the fastest measured implementation. The head packs a block pointer and
-//!   slot id into one atomic word; a stalled consumer can observe pointer ABA
-//!   if a freed block address is reused at the same slot id. Hardware behaves
-//!   correctly because the packed word encodes the full position, while strict
-//!   provenance tools such as Miri may report the recycled pointer, and stale
-//!   `tail_block`/`push_index` snapshots can claim not-yet-pushed slots.
-//!   `len`/`is_empty` use a separate head block-start atomic and never
-//!   dereference a block loaded from the packed head.
-//! * Other targets use the ring-index plus block-hint algorithm (`ring`),
-//!   which only needs `usize` atomics and avoids pointer packing. Its index
-//!   wraps every ~2^31 pushes on 32-bit; a thread stalled across a full cycle
-//!   could revisit a block pointer, the same theoretical ABA window crossbeam
-//!   accepts on its `usize` fallback.
+//! * By default, all targets use the original packed-pointer head algorithm
+//!   (`legacy`), the fastest measured implementation. The head packs a block
+//!   pointer, slot id, and switch bit into one atomic word; a stalled consumer
+//!   can observe pointer ABA if a freed block address is reused at the same
+//!   slot id. Hardware behaves correctly because the packed word encodes the
+//!   full position, while strict provenance tools such as Miri may report the
+//!   recycled pointer, and stale `tail_block`/`push_index` snapshots can claim
+//!   not-yet-pushed slots. `len`/`is_empty` use a separate head block-start
+//!   atomic and never dereference a block loaded from the packed head.
+//! * With the `ring` feature, the ring-index plus block-hint algorithm
+//!   (`ring`) is used instead. It only needs `usize` atomics and avoids pointer
+//!   packing. Its index wraps every ~2^31 pushes on 32-bit; a thread stalled
+//!   across a full cycle could revisit a block pointer, the same theoretical
+//!   ABA window crossbeam accepts on its `usize` fallback.
 
-#[cfg(target_pointer_width = "64")]
+#[cfg(not(feature = "ring"))]
 mod legacy;
-#[cfg(not(target_pointer_width = "64"))]
+#[cfg(feature = "ring")]
 mod ring;
 
-#[cfg(target_pointer_width = "64")]
+#[cfg(not(feature = "ring"))]
 pub use legacy::Queue;
-#[cfg(not(target_pointer_width = "64"))]
+#[cfg(feature = "ring")]
 pub use ring::Queue;
 
 use smallvec::SmallVec;
@@ -37,11 +37,11 @@ use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::Arc;
 
 /// Number of slots in each block.
-pub const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
+const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
 /// Mask for the slot offset within a block.
-pub const BLOCK_MASK: usize = BLOCK_SIZE - 1;
+const BLOCK_MASK: usize = BLOCK_SIZE - 1;
 /// Log2 of [`BLOCK_SIZE`].
-pub const BLOCK_SHIFT: usize = 5;
+const BLOCK_SHIFT: usize = 6;
 
 /// The producing half of a split [`Queue`]. It is `Send` for `T: Send`, but
 /// not cloneable and not `Sync`: `push` takes `&self` and uses interior
@@ -347,7 +347,8 @@ mod tests {
 
         let dropped = Arc::new(AtomicUsize::new(0));
         let q = Queue::new();
-        for _ in 0..100 {
+        let total = BLOCK_SIZE + 5;
+        for _ in 0..total {
             // SAFETY: single-threaded test
             unsafe { q.push(Counted(dropped.clone())) };
         }
@@ -356,7 +357,7 @@ mod tests {
         drop(batch);
         assert_eq!(dropped.load(Ordering::Relaxed), BLOCK_SIZE);
         drop(q);
-        assert_eq!(dropped.load(Ordering::Relaxed), 100);
+        assert_eq!(dropped.load(Ordering::Relaxed), total);
     }
 
     #[test]
