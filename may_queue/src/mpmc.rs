@@ -295,28 +295,20 @@ impl<T> Queue<T> {
 
     /// Install the block after `next_block`, reusing the preallocated spare
     /// block from `block` when available.
+    ///
+    /// Only the last-slot producer of `block` calls this, and only once per
+    /// block, so `next.next` has no competing writer and can be a plain
+    /// release store.
     fn install_next_next(block: &BlockNode<T>, next_block: *mut BlockNode<T>) {
         let next = unsafe { &*next_block };
-        if next.next.load(Ordering::Acquire).is_null() {
-            let spare = block.spare.swap(ptr::null_mut(), Ordering::AcqRel);
-            let new_block = if spare.is_null() {
-                BlockNode::new(block.start + 2 * BLOCK_SIZE)
-            } else {
-                spare
-            };
-            if next
-                .next
-                .compare_exchange(
-                    ptr::null_mut(),
-                    new_block,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
-            {
-                drop(unsafe { Box::from_raw(new_block) });
-            }
-        }
+        debug_assert!(next.next.load(Ordering::Relaxed).is_null());
+        let spare = block.spare.swap(ptr::null_mut(), Ordering::AcqRel);
+        let new_block = if spare.is_null() {
+            BlockNode::new(block.start + 2 * BLOCK_SIZE)
+        } else {
+            spare
+        };
+        next.next.store(new_block, Ordering::Release);
     }
 
     /// push a value to the back of queue
@@ -374,18 +366,8 @@ impl<T> Queue<T> {
                         // the next block: consumers can free the next block
                         // while a delayed slot-0 producer is still running.
                         let spare = BlockNode::new(block.start + 2 * BLOCK_SIZE);
-                        if block
-                            .spare
-                            .compare_exchange(
-                                ptr::null_mut(),
-                                spare,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            )
-                            .is_err()
-                        {
-                            drop(unsafe { Box::from_raw(spare) });
-                        }
+                        debug_assert!(block.spare.load(Ordering::Relaxed).is_null());
+                        block.spare.store(spare, Ordering::Release);
                     }
                     // set the data
                     block.set(id, v);
@@ -563,14 +545,13 @@ impl<T> Queue<T> {
 
     /// Compute the global pop index without dereferencing a block.
     ///
-    /// `start` is loaded before the head index. A block handoff stores the
-    /// next block's start before publishing the new head index, so a reader can
-    /// only pair an older start with a newer head (an underestimate) or the
-    /// next start with the switch bit set (the next pop position).
+    /// Used only by the approximate `len`/`is_empty`, so the loads are
+    /// `Relaxed`; the reader may pair a newer `start` with an older head slot
+    /// id (an overestimate of at most `BLOCK_MASK`).
     #[inline]
     fn head_index(&self) -> usize {
-        let start = self.head.start.load(Ordering::Acquire);
-        let head = self.head.index.load(Ordering::Acquire);
+        let start = self.head.start.load(Ordering::Relaxed);
+        let head = self.head.index.load(Ordering::Relaxed);
         // While the switch bit is set a consumer has claimed the rest of the
         // block; the next pop position is the next block's start, already in
         // `start` (an older `start` snapshot just underestimates).
