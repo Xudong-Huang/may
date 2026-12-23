@@ -61,7 +61,9 @@ impl Config {
         if workers != 0 {
             workers
         } else {
-            let num = num_cpus::get();
+            let num = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
             WORKERS.store(num, Ordering::Relaxed);
             num
         }
