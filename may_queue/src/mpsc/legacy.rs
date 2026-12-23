@@ -30,7 +30,7 @@ use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::Ordering;
 
-use super::{BLOCK_MASK, BLOCK_SHIFT, BLOCK_SIZE};
+use super::{BLOCK_MASK, BLOCK_SHIFT, BLOCK_SIZE, READY_SPINS};
 
 /// Bit just above the slot id in the packed tail, used as the block-switch
 /// lock while the last-slot producer installs the next block.
@@ -104,6 +104,13 @@ impl<T> BlockNode<T> {
             // mark the data ready; the release store publishes the value
             data.ready.store(1, Ordering::Release);
         }
+    }
+
+    #[inline]
+    fn is_ready(&self, id: usize) -> bool {
+        debug_assert!(id < BLOCK_SIZE);
+        let data = unsafe { self.data.get_unchecked(id) };
+        data.ready.load(Ordering::Acquire) != 0
     }
 
     #[inline]
@@ -375,10 +382,26 @@ impl<T> Queue<T> {
         let data = match head.try_get(id) {
             Some(v) => v,
             None => {
-                if pop_index >= self.push_index() {
-                    return None;
-                } else {
-                    head.get(id)
+                // Spin briefly on the slot before reading the tail so a
+                // just-claimed slot resolves without touching the producer's
+                // hot `tail.ptr` line; see `READY_SPINS`.
+                let mut ready = None;
+                for _ in 0..READY_SPINS {
+                    std::hint::spin_loop();
+                    if let Some(v) = head.try_get(id) {
+                        ready = Some(v);
+                        break;
+                    }
+                }
+                match ready {
+                    Some(v) => v,
+                    None => {
+                        if pop_index >= self.push_index() {
+                            return None;
+                        } else {
+                            head.get(id)
+                        }
+                    }
                 }
             }
         };
@@ -463,6 +486,19 @@ impl<T> Queue<T> {
             return v;
         }
 
+        let head = unsafe { &*head_ptr };
+        let id = pop_index & BLOCK_MASK;
+        // See `pop`: spin briefly on the head slot before reading the tail.
+        for _ in 0..READY_SPINS {
+            std::hint::spin_loop();
+            if head.is_ready(id) {
+                let v = unsafe { self.fast_bulk_pop(pop_index, head_ptr) };
+                if !v.is_empty() {
+                    return v;
+                }
+            }
+        }
+
         let push_index = self.push_index();
         if pop_index >= push_index {
             return SmallVec::new();
@@ -470,7 +506,6 @@ impl<T> Queue<T> {
 
         // only pop within a block
         let end = bulk_end(pop_index, push_index);
-        let head = unsafe { &*head_ptr };
         let value = head.copy_to_bulk(pop_index, end);
 
         let new_index = end;

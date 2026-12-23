@@ -38,6 +38,15 @@ const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
 const BLOCK_MASK: usize = BLOCK_SIZE - 1;
 /// Log2 of [`BLOCK_SIZE`].
 const BLOCK_SHIFT: usize = 6;
+/// Number of `spin_loop` iterations `pop`/`bulk_pop` wait for a just-claimed
+/// slot to become ready before consulting the tail index.
+///
+/// The producer claims a slot with the tail CAS and marks it ready a few
+/// instructions later. Reading the tail to decide empty/claimed while the
+/// consumer is chasing the producer touches the producer's hot tail cache
+/// line, forcing a cross-core transfer on every push; a short ready spin
+/// resolves the common case without touching the tail.
+const READY_SPINS: usize = 4;
 
 /// The producing half of a split [`Queue`]. It is cloneable, `Send`, and
 /// `Sync` for `T: Send`, so multiple producers can share it and push safely.

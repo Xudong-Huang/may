@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remove the separate `mpmc` ring backend; `mpmc` always uses the hybrid ring-index head plus packed-pointer tail backend (the `ring` feature still selects the ring-index `mpsc`/`spmc` backends)
 - Add stable `mpmc` tests for boundaries, interleaved push/pop, reuse after empty, bulk popping, drop accounting, multi-producer/multi-consumer stress, concurrent bulk pop, and `len` bounds, plus nightly `mpmc` benchmarks with crossbeam `SegQueue` controls and an `mpmc` small-stack block allocation regression test
 
+### Changed
+
+- In `mpsc` `pop`/`bulk_pop` (legacy and ring backends), spin briefly on the head slot's ready flag before consulting the tail index so a just-claimed slot resolves without loading the producer's hot tail cache line; this removes a cross-core transfer per push when the consumer chases the producer (1p1c)
+
 ## [0.3.1] - 2026-12-22
 
 Performance and robustness release. Defaults `mpsc`/`spmc` to the
