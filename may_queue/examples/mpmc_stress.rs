@@ -66,6 +66,9 @@ fn unix_now() -> u64 {
 
 const BULK_BATCH: usize = 64;
 
+/// Check the queue length for backpressure once every this many pushes.
+const LEN_CHECK_INTERVAL: u64 = 1000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackendKind {
     May,
@@ -229,6 +232,7 @@ struct Config {
     seconds: u64,
     status_interval: u64,
     stall_seconds: u64,
+    max_len: usize,
 }
 
 impl Default for Config {
@@ -246,6 +250,7 @@ impl Default for Config {
             seconds: 7 * 24 * 60 * 60,
             status_interval: 10,
             stall_seconds: 60,
+            max_len: 10000,
         }
     }
 }
@@ -262,6 +267,7 @@ fn usage() -> &'static str {
        --seconds S          run duration in seconds; 0 = run until interrupted (default 604800 = 7 days)\n\
        --status-interval S  print status every S seconds (default 10)\n\
        --stall-seconds S    warn if producer/consumer progress stalls for S seconds (default 60)\n\
+       --max-len N          backpressure: producers wait while queue.len() >= N; 0 = unlimited (default 10000)\n\
        --seed N             RNG seed (default 0x123456789abcdef0)\n\
        --help               show this help\n"
 }
@@ -320,6 +326,11 @@ fn parse_args() -> Result<Config, String> {
                 cfg.stall_seconds = next("--stall-seconds")?
                     .parse()
                     .map_err(|_| "invalid --stall-seconds".to_string())?;
+            }
+            "--max-len" => {
+                cfg.max_len = next("--max-len")?
+                    .parse()
+                    .map_err(|_| "invalid --max-len".to_string())?;
             }
             "--seed" => {
                 let s = next("--seed")?;
@@ -402,6 +413,7 @@ struct Shared {
     stats: Vec<WorkerStats>,
     producers: usize,
     bulk_percent: u32,
+    max_len: usize,
     start: Instant,
     stop_producers: AtomicBool,
     producers_done: AtomicBool,
@@ -474,6 +486,19 @@ fn producer_worker(shared: Arc<Shared>, idx: usize, producer: usize, seed: u64) 
         queue.push(item);
         pushed_sum = pushed_sum.wrapping_add(checksum);
         seq += 1;
+
+        // Backpressure: check the length only every LEN_CHECK_INTERVAL pushes
+        // and wait for consumers to drain when the queue is at/over the cap.
+        if shared.max_len != 0 && seq % LEN_CHECK_INTERVAL == 0 {
+            let mut wait_streak = 0usize;
+            while queue.len() >= shared.max_len {
+                if shared.stopping() || shared.stop_producers.load(Ordering::Relaxed) {
+                    break;
+                }
+                spin_or_yield(wait_streak);
+                wait_streak = wait_streak.saturating_add(1);
+            }
+        }
 
         if seq >= stored_ops + 256 {
             stored_ops = seq;
@@ -778,7 +803,7 @@ fn write_failure_report(
     .unwrap();
     writeln!(
         &mut report,
-        "config: producers={} consumers={} observers={} bulk_percent={} seed=0x{:016x} seconds={} status_interval={}s stall_seconds={}s",
+        "config: producers={} consumers={} observers={} bulk_percent={} seed=0x{:016x} seconds={} status_interval={}s stall_seconds={}s max_len={}",
         cfg.producers,
         cfg.consumers,
         cfg.observers,
@@ -786,7 +811,8 @@ fn write_failure_report(
         cfg.seed,
         cfg.seconds,
         cfg.status_interval,
-        cfg.stall_seconds
+        cfg.stall_seconds,
+        cfg.max_len
     )
     .unwrap();
     writeln!(
@@ -860,7 +886,7 @@ fn main() {
 
     let start = Instant::now();
     println!(
-        "[mpmc_stress] pid={} backend={} producers={} consumers={} observers={} bulk_percent={} seed=0x{:016x} seconds={} status_interval={}s stall_seconds={}s",
+        "[mpmc_stress] pid={} backend={} producers={} consumers={} observers={} bulk_percent={} seed=0x{:016x} seconds={} status_interval={}s stall_seconds={}s max_len={}",
         std::process::id(),
         cfg.backend.name(),
         cfg.producers,
@@ -871,6 +897,7 @@ fn main() {
         cfg.seconds,
         cfg.status_interval,
         cfg.stall_seconds,
+        cfg.max_len,
     );
     let _ = std::io::stdout().flush();
 
@@ -890,6 +917,7 @@ fn main() {
         stats,
         producers: cfg.producers,
         bulk_percent: cfg.bulk_percent,
+        max_len: cfg.max_len,
         start,
         stop_producers: AtomicBool::new(false),
         producers_done: AtomicBool::new(false),
