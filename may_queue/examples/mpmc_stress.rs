@@ -119,11 +119,8 @@ impl<T> Backend<T> {
             Backend::May(q) => q.bulk_pop(),
             Backend::SegQueue(q) => {
                 let mut batch = SmallVec::new();
-                while batch.len() < BULK_BATCH {
-                    match q.pop() {
-                        Some(v) => batch.push(v),
-                        None => break,
-                    }
+                if let Some(v) = q.pop() {
+                    batch.push(v);
                 }
                 batch
             }
