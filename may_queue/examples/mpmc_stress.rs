@@ -1,10 +1,14 @@
-//! Long-running high-contention stress test for `mpmc::Queue`.
+//! Long-running high-contention stress test for `mpmc::Queue` and
+//! `crossbeam_queue::SegQueue`.
 //!
 //! The example runs producers, consumers (mixing `pop` and `bulk_pop`), and
 //! `len`/`is_empty` observers against one shared queue. Every value carries a
 //! magic tag, producer id, sequence number, random payload, and checksum; the
 //! example verifies them on every pop and, at the end of a finite run, checks
 //! per-producer counts/sums and value-drop accounting.
+//!
+//! The default backend is `may` (`may_queue::mpmc::Queue`); pass
+//! `--backend crossbeam` to stress `crossbeam_queue::SegQueue`.
 //!
 //! Run:
 //!
@@ -17,7 +21,7 @@
 //! validation failure or panic prints a detailed report (and writes
 //! `mpmc_stress_failure.log`) before exiting with status 1.
 
-use may_queue::mpmc;
+use smallvec::SmallVec;
 use std::fmt::Write as FmtWrite;
 use std::io::Write as IoWrite;
 use std::panic;
@@ -60,8 +64,84 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn backend_name() -> &'static str {
-    "legacy"
+const BULK_BATCH: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackendKind {
+    May,
+    SegQueue,
+}
+
+impl BackendKind {
+    fn name(self) -> &'static str {
+        match self {
+            BackendKind::May => "may",
+            BackendKind::SegQueue => "crossbeam",
+        }
+    }
+}
+
+enum Backend<T> {
+    May(may_queue::mpmc::Queue<T>),
+    SegQueue(crossbeam_queue::SegQueue<T>),
+}
+
+impl<T> Backend<T> {
+    fn new(kind: BackendKind) -> Self {
+        match kind {
+            BackendKind::May => Backend::May(may_queue::mpmc::Queue::new()),
+            BackendKind::SegQueue => Backend::SegQueue(crossbeam_queue::SegQueue::new()),
+        }
+    }
+
+    #[inline]
+    fn push(&self, v: T) {
+        match self {
+            Backend::May(q) => q.push(v),
+            Backend::SegQueue(q) => q.push(v),
+        }
+    }
+
+    #[inline]
+    fn pop(&self) -> Option<T> {
+        match self {
+            Backend::May(q) => q.pop(),
+            Backend::SegQueue(q) => q.pop(),
+        }
+    }
+
+    #[inline]
+    fn bulk_pop(&self) -> SmallVec<[T; BULK_BATCH]> {
+        match self {
+            Backend::May(q) => q.bulk_pop(),
+            Backend::SegQueue(q) => {
+                let mut batch = SmallVec::new();
+                while batch.len() < BULK_BATCH {
+                    match q.pop() {
+                        Some(v) => batch.push(v),
+                        None => break,
+                    }
+                }
+                batch
+            }
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Backend::May(q) => q.len(),
+            Backend::SegQueue(q) => q.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Backend::May(q) => q.is_empty(),
+            Backend::SegQueue(q) => q.is_empty(),
+        }
+    }
 }
 
 fn op_name(op: u64) -> &'static str {
@@ -140,6 +220,7 @@ impl Drop for Item {
 
 #[derive(Clone, Debug)]
 struct Config {
+    backend: BackendKind,
     producers: usize,
     consumers: usize,
     observers: usize,
@@ -156,6 +237,7 @@ impl Default for Config {
             .map(|n| n.get())
             .unwrap_or(4);
         Config {
+            backend: BackendKind::May,
             producers: cpus.min(MAX_PRODUCERS),
             consumers: cpus.min(MAX_CONSUMERS),
             observers: 1,
@@ -172,6 +254,7 @@ fn usage() -> &'static str {
     "Usage: mpmc_stress [options]\n\
      \n\
      Options:\n\
+       --backend NAME       queue backend: may or crossbeam/segqueue (default: may)\n\
        --producers N        producer threads (default: available_parallelism, max 64)\n\
        --consumers N        consumer threads (default: available_parallelism, max 64)\n\
        --observers N        len/is_empty observer threads (default: 1, max 16)\n\
@@ -195,6 +278,13 @@ fn parse_args() -> Result<Config, String> {
             "--help" | "-h" => {
                 print!("{}", usage());
                 std::process::exit(0);
+            }
+            "--backend" => {
+                cfg.backend = match next("--backend")?.as_str() {
+                    "may" | "may_queue" => BackendKind::May,
+                    "crossbeam" | "segqueue" => BackendKind::SegQueue,
+                    other => return Err(format!("invalid --backend: {other}")),
+                };
             }
             "--producers" => {
                 cfg.producers = next("--producers")?
@@ -308,7 +398,7 @@ impl WorkerStats {
 }
 
 struct Shared {
-    queue: Arc<mpmc::Queue<Item>>,
+    queue: Arc<Backend<Item>>,
     stats: Vec<WorkerStats>,
     producers: usize,
     bulk_percent: u32,
@@ -338,7 +428,7 @@ struct ConsumerResult {
     drops: u64,
 }
 
-fn validate_item(item: &Item, producers: usize, queue: &mpmc::Queue<Item>) {
+fn validate_item(item: &Item, producers: usize, queue: &Backend<Item>) {
     let expected = item_checksum(item.producer, item.seq, item.a, item.b);
     if item.magic != MAGIC || item.producer as usize >= producers || item.checksum != expected {
         let thread = thread::current();
@@ -683,7 +773,7 @@ fn write_failure_report(
         unix_now(),
         elapsed.as_secs_f64(),
         std::process::id(),
-        backend_name()
+        cfg.backend.name()
     )
     .unwrap();
     writeln!(
@@ -772,7 +862,7 @@ fn main() {
     println!(
         "[mpmc_stress] pid={} backend={} producers={} consumers={} observers={} bulk_percent={} seed=0x{:016x} seconds={} status_interval={}s stall_seconds={}s",
         std::process::id(),
-        backend_name(),
+        cfg.backend.name(),
         cfg.producers,
         cfg.consumers,
         cfg.observers,
@@ -796,7 +886,7 @@ fn main() {
     }
 
     let shared = Arc::new(Shared {
-        queue: Arc::new(mpmc::Queue::new()),
+        queue: Arc::new(Backend::new(cfg.backend)),
         stats,
         producers: cfg.producers,
         bulk_percent: cfg.bulk_percent,
@@ -1046,7 +1136,7 @@ fn main() {
     let secs = elapsed.as_secs_f64().max(0.001);
     println!(
         "[result] PASS backend={} elapsed={:.3}s pushed={} popped={} bulk_ops={} drops={} rate={:.0}/s leftover_len={} leftover_empty={}",
-        backend_name(),
+        cfg.backend.name(),
         elapsed.as_secs_f64(),
         total_pushed,
         total_popped,
