@@ -27,7 +27,7 @@ default = ["inner_cache"]
 # Cache producer-side block pointers in `spsc` queues to avoid reloading them
 # on every push.
 inner_cache = []
-# Use the ring-index plus block-hint `mpsc`/`spmc`/`mpmc` backends instead of
+# Use the ring-index plus block-hint `mpsc`/`spmc` backends instead of
 # the default packed-pointer `legacy` backends.
 ring = []
 

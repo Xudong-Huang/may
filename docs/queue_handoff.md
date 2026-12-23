@@ -7,12 +7,9 @@ Latest docs/changelog commit: `6cebffe`
 
 ## 2026-12-22 mpmc update
 
-`may_queue/src/mpmc` is split into `mpmc/mod.rs` (constants, `Default`,
-shared stable tests and nightly benches) plus two backends selected by the
-`ring` feature (`legacy` is the default):
-
-- `mpmc/legacy.rs` (default): ring-index + block-hint head (like the ring
-  backend) and packed-pointer tail. The tail packs `(block | id)` with the
+`may_queue/src/mpmc.rs` holds the single hybrid backend: ring-index +
+block-hint head and packed-pointer tail (the separate `mpmc/ring.rs` backend
+was removed once the head became ring-index based). The tail packs `(block | id)` with the
   `SWITCH` bit just above the slot id (blocks are 128-byte aligned so that
   bit is free), and `Head`/`Tail` each carry a separate `start` atomic
   tracking the block's global start index so `len`/`is_empty` never
@@ -51,35 +48,17 @@ shared stable tests and nightly benches) plus two backends selected by the
   and frees the remaining block chain from the head block (including any
   leftover `spare` blocks). The head ring wraps at `HEAD_HAS_NEXT` (~2^62
   pushes on 64-bit, ~2^30 on 32-bit), the same theoretical stalled-thread ABA
-  window as the ring backend; the accepted tail provenance/pointer-ABA caveat
-  remains (see "Findings" and "Rejected approaches").
-- `mpmc/ring.rs` (`cfg(feature = "ring")`): ring-index plus block-hint head
-  and tail. `Head` is one `CachePadded` region holding `index` (`0..SWITCH`,
-  top bit is the block-switch lock), a `block` hint, and a `has_next` hint;
-  `Tail` keeps `index` and `block` on separate cache lines like `mpsc::Tail`.
-  Masking off the switch bit always yields the logical next position (the
-  next block's start during a handoff), so empty checks and bulk range
-  claims do not wait for the switch to clear. Blocks use the same `used`
-  counter, `next` chain, `spare`-based slot-0 preallocation, ready flags, and
-  last-reader frees as the legacy backend. The ring wrap lands on a block
-  boundary and reuses the normal switch handoff; the theoretical
-  index-wrap ABA window is the same as the other ring backends (~2^31 pushes
-  on 32-bit, ~2^63 on 64-bit) and is documented in the module.
-- Both backends add a `has_next` head hint: when the head moves into a block,
-  the handoff winner records whether the tail is in a later block (all slots
-  of the new head block are already claimed). When set, `pop` and `bulk_pop`
-  skip loading the contended tail index (and, in legacy, the tail-switch
-  wait) until the head crosses the next block boundary. In legacy the hint
-  is computed from the underestimating `tail_index()` (conservative) and is
-  encoded as a `HEAD_HAS_NEXT` bit in the packed head word (blocks are
-  256-byte aligned so the bit is free), so the hint and head position are
-  CASed together and a recycled block address cannot pair a stale hint with
-  a new block; in ring the hint is `wrap_distance(new_index, tail_index) >=
-  BLOCK_SIZE` stored in a `Head` field. The hint is stored before the head
-  position store (`Release`), and a consumer that pairs an old head position
-  with a newer hint is harmless because the CAS fails and the old block is
-  fully claimed. This was the largest single speedup on the multi-threaded
-  benchmarks (see "mpmc performance").
+  window as the other ring-index backends; the accepted tail
+  provenance/pointer-ABA caveat remains (see "Findings" and "Rejected approaches").
+- The `has_next` head hint: when the head moves into a block, the handoff
+  winner records whether the tail is in a later block (all slots of the new
+  head block are already claimed). When set, `pop` and `bulk_pop` skip
+  loading the contended tail index (and the tail-switch wait) until the head
+  crosses the next block boundary. The hint is computed from the
+  underestimating `tail_index()` (conservative) and is encoded as a
+  `HEAD_HAS_NEXT` bit in the ring-index head word, so it is CASed together
+  with the head position. This was the largest single speedup on the
+  multi-threaded benchmarks (see "mpmc performance").
 
 Public API: a shared `mpmc::Queue` (`push`, `pop`, `bulk_pop`, `len`,
 `is_empty`, all safe for concurrent use, `Send + Sync` for `T: Send`, and
@@ -92,9 +71,9 @@ producers and consumers share the head and tail directly.
 Linux host (same host/config as spmc above; 3 alternating rounds of the multi
 benchmarks; crossbeam `SegQueue` rows are the same-binary controls; medians):
 
-Legacy backend:
+Current backend (hybrid):
 
-| Bench | Legacy | Crossbeam |
+| Bench | Hybrid | Crossbeam |
 |---|---:|---:|
 | `single_thread_test` | 17.2 ns | 23.4 ns |
 | `multi_1p1c_test` | 17.87 ms | 55.04 ms |
@@ -104,7 +83,7 @@ Legacy backend:
 | `bulk_1p1c_bench` | 32.45 ms | — |
 | `bulk_4p4c_test` | 34.68 ms | — |
 
-Ring backend:
+Historical ring backend (removed):
 
 | Bench | Ring | Crossbeam |
 |---|---:|---:|
@@ -119,14 +98,13 @@ Ring backend:
 The bulk benches and `single_thread_test` were measured in fewer rounds (bulk
 single round; single 2 rounds); crossbeam `4p4c` rows have high variance
 (±20-34 ms). The `has_next` hint produced the main gains on Linux: single
-rounds before it measured legacy 1p1c 36.9 ms, 2p1c 38.9 ms, 4p4c 39.2 ms and
-ring 1p1c 34.1 ms, 2p1c 42.3 ms, 4p4c 42.7 ms; `1p2c` stayed roughly flat
-(legacy 32.0 -> 33.1 ms, ring 33.1 -> 34.2 ms), where many-consumer head CAS
-and block `used` contention dominate. Both backends beat
+rounds before it measured 1p1c 36.9 ms, 2p1c 38.9 ms, 4p4c 39.2 ms; `1p2c`
+stayed roughly flat (32.0 -> 33.1 ms), where many-consumer head CAS and block
+`used` contention dominate. The hybrid backend beats
 `crossbeam_queue::SegQueue` on every measured multi-threaded shape. After the
-legacy hint moved into the packed head word (256-byte-aligned blocks), a spot
-check measured single 17.0 ns, 1p1c 16.4 ms, 2p1c 25.3 ms, 1p2c 29.0 ms, and
-4p4c 14.8 ms, still ahead of the crossbeam controls.
+hint moved into the ring-index head word, a spot check measured single
+17.0 ns, 1p1c 16.4 ms, 2p1c 25.3 ms, 1p2c 29.0 ms, and 4p4c 14.8 ms, still
+ahead of the crossbeam controls.
 
 ## 2026-12-21 update (`queue_refine`)
 
@@ -668,11 +646,12 @@ intentionally changing public `BLOCK_SIZE`.
 7. **Minor docs**: `mpsc::Queue::len` doc could note approximate under
    concurrency like `spmc`/`spsc`; root `docs/` is excluded from published
    crate package.
-8. **mpmc**: both backends are implemented and tested (stable tests, Miri on
-   the ring backend and key legacy concurrent tests). Open: verify the
-   benchmark numbers on Windows; if many-consumer contention shows up,
-   consider replacing the shared block-level `used` fetch_sub with per-slot
-   read state; consider a `has_next`-aware `is_empty` fast path.
+8. **mpmc**: the single hybrid backend is implemented and tested (stable
+   tests and Miri on key concurrent tests). Open: if many-consumer contention
+   shows up, consider replacing the shared block-level `used` fetch_sub with
+   per-slot read state (prototyped; per-slot/contiguous layouts fixed the
+   pop-only imbalance but regressed 4p4c/bulk benchmarks, so reverted);
+   consider a `has_next`-aware `is_empty` fast path.
 
 ## Verification commands
 
@@ -706,9 +685,7 @@ cargo test -p may_queue --lib --features ring mpmc
 cargo +nightly miri test -p may_queue --lib mpmc::tests::reuse_after_empty
 cargo +nightly miri test -p may_queue --lib mpmc::tests::multi_producer_consumer
 cargo +nightly miri test -p may_queue --lib mpmc::tests::multi_consumer_bulk_pop
-cargo +nightly miri test -p may_queue --lib --features ring mpmc
 cargo +nightly bench -p may_queue -- mpmc::test
-cargo +nightly bench -p may_queue --features ring -- mpmc::test
 ```
 
 Note: benchmark numbers fluctuate significantly on this machine; use multiple

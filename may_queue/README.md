@@ -17,7 +17,7 @@ used standalone.
 | [`spsc`](src/spsc.rs) | Single producer, single consumer | `Sender`, `Receiver` (not cloneable) | `Receiver::peek`/`peek_with`, `bulk_pop` |
 | [`mpsc`](src/mpsc/mod.rs) | Multi-producer, single consumer | Cloneable `Sender`, `!Sync` `Receiver` | `Receiver::peek`/`peek_with`, `bulk_pop` |
 | [`spmc`](src/spmc/mod.rs) | Single producer, multi-consumer | `!Sync` `Sender`, cloneable `Receiver` | `bulk_pop`; `Local`/`Steal` work-stealing run queues |
-| [`mpmc`](src/mpmc/mod.rs) | Multi-producer, multi-consumer | Shared `Queue` (no split handles) | `push`, `pop`, `bulk_pop`; `Send + Sync` for `T: Send` |
+| [`mpmc`](src/mpmc.rs) | Multi-producer, multi-consumer | Shared `Queue` (no split handles) | `push`, `pop`, `bulk_pop`; `Send + Sync` for `T: Send` |
 | [`mpsc_list_v1`](src/mpsc_list_v1.rs) | Multi-producer, single consumer | `Sender`, `Receiver`, removable `Entry` | Linked list with `Entry::remove`, `Receiver::pop_if`, `peek_with` |
 | [`atomic_option`](src/atomic_option.rs) | — | — | Lock-free `AtomicOption<T>` slot (`some`, `store`, `take`, `swap`, `clear`) |
 
@@ -127,15 +127,16 @@ documentation for the exact contracts.
 
 - `inner_cache` (default): cache producer-side block pointers in `spsc` queues
   to avoid reloading them on every push.
-- `ring`: use the ring-index plus block-hint `mpsc`/`spmc`/`mpmc` backends
+- `ring`: use the ring-index plus block-hint `mpsc`/`spmc` backends
   instead of the default packed-pointer `legacy` backends.
 
-By default `mpsc`, `spmc`, and `mpmc` use the packed-pointer `legacy` backends
-on all targets (the fastest measured implementation). They pack a block
-pointer, slot id, and switch bit into one atomic word; the accepted
-provenance/pointer-ABA caveats are documented in the crate and module docs.
-The `ring` feature selects the ring-index backends, which only use `usize`
-atomics and avoid pointer packing.
+By default `mpsc` and `spmc` use the packed-pointer `legacy` backends on all
+targets (the fastest measured implementation). They pack a block pointer, slot
+id, and switch bit into one atomic word; the accepted provenance/pointer-ABA
+caveats are documented in the crate and module docs. The `ring` feature selects
+the ring-index backends for `mpsc`/`spmc`, which only use `usize` atomics and
+avoid pointer packing. `mpmc` always uses a hybrid backend: a ring-index plus
+block-hint head (avoiding head pointer ABA) and a packed-pointer tail.
 
 ## Testing
 

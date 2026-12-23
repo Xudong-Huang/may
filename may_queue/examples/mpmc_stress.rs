@@ -6,16 +6,10 @@
 //! example verifies them on every pop and, at the end of a finite run, checks
 //! per-producer counts/sums and value-drop accounting.
 //!
-//! Run the legacy backend:
+//! Run:
 //!
 //! ```sh
 //! cargo run --release -p may_queue --example mpmc_stress -- --seconds 604800
-//! ```
-//!
-//! Run the ring backend:
-//!
-//! ```sh
-//! cargo run --release -p may_queue --features ring --example mpmc_stress -- --seconds 604800
 //! ```
 //!
 //! `--seconds 0` runs until interrupted. Status lines are printed every
@@ -67,11 +61,7 @@ fn unix_now() -> u64 {
 }
 
 fn backend_name() -> &'static str {
-    if cfg!(feature = "ring") {
-        "ring"
-    } else {
-        "legacy"
-    }
+    "legacy"
 }
 
 fn op_name(op: u64) -> &'static str {
