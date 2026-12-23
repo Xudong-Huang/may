@@ -190,7 +190,18 @@ impl<T> BlockNode<T> {
     #[inline]
     fn copy_to_bulk(&self, start: usize, len: usize) -> SmallVec<[T; BLOCK_SIZE]> {
         let start = start & BLOCK_MASK;
-        SmallVec::from_iter((start..start + len).map(|i| self.get(i)))
+        let mut out = SmallVec::<[T; BLOCK_SIZE]>::with_capacity(len);
+        unsafe {
+            // Fill in reverse order to preserve FIFO order while reading the
+            // most recently claimed slots first (measured faster than forward
+            // reads on the bulk benchmarks).
+            let base = out.as_mut_ptr();
+            for offset in (0..len).rev() {
+                base.add(offset).write(self.get(start + offset));
+            }
+            out.set_len(len);
+        }
+        out
     }
 }
 
