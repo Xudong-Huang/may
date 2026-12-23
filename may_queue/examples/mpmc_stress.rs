@@ -32,8 +32,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_utils::CachePadded;
 
-const MAX_PRODUCERS: usize = 64;
-const MAX_CONSUMERS: usize = 64;
 const MAX_OBSERVERS: usize = 16;
 
 const MAGIC: u64 = 0x4d50_4d43_5155_4555; // "MPMCQUEU"
@@ -232,21 +230,25 @@ struct Config {
     max_len: usize,
 }
 
+fn available_cpus() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+}
+
 impl Default for Config {
     fn default() -> Self {
-        let cpus = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
+        let cpus = available_cpus();
         Config {
             backend: BackendKind::May,
-            producers: cpus.min(MAX_PRODUCERS),
-            consumers: cpus.min(MAX_CONSUMERS),
-            observers: 1,
-            bulk_percent: 20,
+            producers: 4.min(cpus),
+            consumers: 4.min(cpus),
+            observers: 0,
+            bulk_percent: 2,
             seed: 0x1234_5678_9abc_def0,
-            seconds: 7 * 24 * 60 * 60,
-            status_interval: 10,
-            stall_seconds: 60,
+            seconds: 60,
+            status_interval: 2,
+            stall_seconds: 10,
             max_len: 10000,
         }
     }
@@ -257,13 +259,13 @@ fn usage() -> &'static str {
      \n\
      Options:\n\
        --backend NAME       queue backend: may or crossbeam/segqueue (default: may)\n\
-       --producers N        producer threads (default: available_parallelism, max 64)\n\
-       --consumers N        consumer threads (default: available_parallelism, max 64)\n\
-       --observers N        len/is_empty observer threads (default: 1, max 16)\n\
-       --bulk-percent P     percent of consumer calls that use bulk_pop (0..=100, default 20)\n\
-       --seconds S          run duration in seconds; 0 = run until interrupted (default 604800 = 7 days)\n\
-       --status-interval S  print status every S seconds (default 10)\n\
-       --stall-seconds S    warn if producer/consumer progress stalls for S seconds (default 60)\n\
+       --producers N        producer threads (default: 4, max: available_parallelism)\n\
+       --consumers N        consumer threads (default: 4, max: available_parallelism)\n\
+       --observers N        len/is_empty observer threads (default: 0, max 16)\n\
+       --bulk-percent P     percent of consumer calls that use bulk_pop (0..=100, default 2)\n\
+       --seconds S          run duration in seconds; 0 = run until interrupted (default 60)\n\
+       --status-interval S  print status every S seconds (default 2)\n\
+       --stall-seconds S    warn if producer/consumer progress stalls for S seconds (default 10)\n\
        --max-len N          backpressure: producers wait while queue.len() >= N; 0 = unlimited (default 10000)\n\
        --seed N             RNG seed (default 0x123456789abcdef0)\n\
        --help               show this help\n"
@@ -342,11 +344,12 @@ fn parse_args() -> Result<Config, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    if cfg.producers == 0 || cfg.producers > MAX_PRODUCERS {
-        return Err(format!("--producers must be in 1..={MAX_PRODUCERS}"));
+    let cpus = available_cpus();
+    if cfg.producers == 0 || cfg.producers > cpus {
+        return Err(format!("--producers must be in 1..={cpus}"));
     }
-    if cfg.consumers == 0 || cfg.consumers > MAX_CONSUMERS {
-        return Err(format!("--consumers must be in 1..={MAX_CONSUMERS}"));
+    if cfg.consumers == 0 || cfg.consumers > cpus {
+        return Err(format!("--consumers must be in 1..={cpus}"));
     }
     if cfg.observers > MAX_OBSERVERS {
         return Err(format!("--observers must be <= {MAX_OBSERVERS}"));
