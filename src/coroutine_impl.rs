@@ -664,8 +664,9 @@ fn park_timeout_impl(dur: Option<Duration>) {
     };
 
     let cancel = current_cancel_data_from(local);
-    let co_handle = unsafe { &*local.as_ptr() }.get_co().clone();
-    co_handle
+    let local = unsafe { &*local.as_ptr() };
+    local
+        .get_co()
         .inner
         .park
         .park_timeout_with_cancel(dur, cancel)
