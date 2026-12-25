@@ -691,3 +691,19 @@ cargo +nightly bench -p may_queue -- mpmc::test
 Note: benchmark numbers fluctuate significantly on this machine; use multiple
 alternating rounds / medians and compare crossbeam control rows in the same
 binary for noise.
+
+## 2026-12-25 `const fn new()` & `0.3.1` release
+
+- Made `Queue::new` a `const fn` across `spsc`, `mpsc` (`legacy` and `ring`),
+  `spmc` (`legacy` and `ring`), and `mpmc`, initializing head/tail block
+  pointers to `ptr::null_mut()` and deferring initial block allocation to the
+  first `push` (with `std::hint::cold_path()` hints on the null-check paths).
+- Multi-producer `push` (`mpmc`, `mpsc/legacy`, `mpsc/ring`) claims the switch
+  bit as an initialization lock (`TAIL_SWITCH` / `SWITCH`) so only one producer
+  allocates the initial block(s) and claims slot `0`; single-producer `push`
+  (`spsc`, `spmc/legacy`, `spmc/ring`) allocates lazily without a lock and
+  publishes `head.block` before advancing the tail index.
+- `Drop` on all five queue implementations returns early without freeing when
+  no blocks were allocated.
+- `may_queue` `0.3.1` released and tagged `may_queue_0.3.1` (includes `mpmc`,
+  `mpsc` `READY_SPINS` slot-ready spin optimization, and `const fn new()`).

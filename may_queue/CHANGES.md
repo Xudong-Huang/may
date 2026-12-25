@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-25
+
+Performance, `const` initialization, and robustness release. Adds `mpmc`, makes
+`Queue::new` a `const fn` across all block queues, defaults `mpsc`/`spmc` to
+the packed-pointer legacy backends, rolls back speculative `spmc` claims
+instead of waiting, and preallocates the next-next `mpsc` block.
+
 ### Added
 
 - Add an `mpmc` module: an unbounded multi-producer, multi-consumer block queue exposed as a shared `Queue` (`Send + Sync` for `T: Send`, no split handles, like `crossbeam_queue::SegQueue`) with `push`, `pop`, `bulk_pop`, and approximate `len`/`is_empty`; slots carry a ready flag so consumers wait for claimed values, and blocks are freed by the consumer that reads their last slot
@@ -15,25 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preallocate the `mpmc` next-next block in a per-block `spare` slot consumed by the last-slot producer, avoiding a use-after-free when consumers free the next block while a delayed slot-0 producer is still installing it
 - Fix an `mpmc` head ABA: a stale packed `(block, id)` head word could match a recycled block address and let `pop`/`bulk_pop` claim slots past the tail, moving the head into a block whose `next` pointer was not installed yet; the head now CASes a ring index with a block hint instead of a packed pointer
 - Remove the separate `mpmc` ring backend; `mpmc` always uses the hybrid ring-index head plus packed-pointer tail backend (the `ring` feature still selects the ring-index `mpsc`/`spmc` backends)
-- Add stable `mpmc` tests for boundaries, interleaved push/pop, reuse after empty, bulk popping, drop accounting, multi-producer/multi-consumer stress, concurrent bulk pop, and `len` bounds, plus nightly `mpmc` benchmarks with crossbeam `SegQueue` controls and an `mpmc` small-stack block allocation regression test
+- Add stable `mpmc` tests for boundaries, interleaved push/pop, reuse after empty, bulk popping, drop accounting, multi-producer/multi-consumer stress, concurrent bulk pop, `const`/`static` construction, and `len` bounds, plus nightly `mpmc` benchmarks with crossbeam `SegQueue` controls and an `mpmc` small-stack block allocation regression test
+- Add an `spmc` concurrent `len`/`is_empty` test while a producer pushes and a consumer pops
+- Add a `ring` feature to select the ring-index `mpsc`/`spmc` backends; the packed-pointer `legacy` backends are now used by default on all targets
 
 ### Changed
 
 - Make `Queue::new` a `const fn` across `spsc`, `mpsc` (legacy and ring), `spmc` (legacy and ring), and `mpmc`, deferring block allocation until the first `push` (with `std::hint::cold_path()` hints on the lazy-init branches) so queues can be constructed in `const`/`static` items with zero allocation if unused
 - In `mpsc` `pop`/`bulk_pop` (legacy and ring backends), spin briefly on the head slot's ready flag before consulting the tail index so a just-claimed slot resolves without loading the producer's hot tail cache line; this removes a cross-core transfer per push when the consumer chases the producer (1p1c)
-
-## [0.3.1] - 2026-12-22
-
-Performance and robustness release. Defaults `mpsc`/`spmc` to the
-packed-pointer legacy backends, rolls back speculative `spmc` claims instead
-of waiting, and preallocates the next-next `mpsc` block.
-
-### Added
-
-- Add an `spmc` concurrent `len`/`is_empty` test while a producer pushes and a consumer pops
-- Add a `ring` feature to select the ring-index `mpsc`/`spmc` backends; the packed-pointer `legacy` backends are now used by default on all targets
-
-### Changed
 
 - Use the original packed-pointer `spmc` head algorithm by default (the fastest measured implementation), with the ring-index plus block-hint implementation available behind the `ring` feature; both backends expose the same public API, and safe `len`/`is_empty` read a separate head block-start atomic so they never dereference a stale head block snapshot
 - Roll back speculative `spmc` claims of not-yet-pushed slots with a CAS in `pop`/`local_pop`/`bulk_pop` (shared `Queue::rollback_head` helper) instead of waiting for a producer, so a missing producer no longer hangs; `bulk_pop` retries with fresh snapshots, and `local_pop` no longer skips a slot by advancing `tail.index` or asserts on the stale-snapshot/ABA race

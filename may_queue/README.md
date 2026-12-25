@@ -82,8 +82,9 @@ assert_eq!(q.pop(), None);
 ```
 
 `Queue` is `Send` and `Sync` for `T: Send`, so producers and consumers can
-share it directly across threads (like `crossbeam_queue::SegQueue`); there are
-no split `Sender`/`Receiver` handles.
+share it directly across threads (like `crossbeam_queue::SegQueue`), or place
+it in a `static` (`static Q: mpmc::Queue<i32> = mpmc::Queue::new();`); there
+are no split `Sender`/`Receiver` handles.
 
 ### Local run queues for work stealing
 
