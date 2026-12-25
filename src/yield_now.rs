@@ -1,6 +1,8 @@
-use crate::coroutine_impl::{current_cancel_data, is_coroutine};
+use crate::cancel::Cancel;
+use crate::coroutine_impl::{current_cancel_data, current_cancel_data_from};
 use crate::coroutine_impl::{CoroutineImpl, EventResult, EventSource, EventSubscriber};
 use crate::likely::{likely, unlikely};
+use crate::local::get_co_local_data;
 use crate::scheduler::get_scheduler;
 
 use generator::{co_get_yield, co_set_para, co_yield_with};
@@ -27,9 +29,16 @@ fn make_subscriber<T: EventSource>(resource: &T) -> EventSubscriber {
 /// yield internal `EventSource` ref
 /// it's ok to return a ref of object on the generator's stack
 /// just like return the ref of a struct member
+#[cfg_attr(not(feature = "io_cancel"), allow(dead_code))]
 #[inline]
 pub fn yield_with<T: EventSource>(resource: &T) {
-    let cancel = current_cancel_data();
+    yield_with_cancel(resource, current_cancel_data());
+}
+
+/// Yield with the coroutine's cancel state already resolved, so callers that
+/// already looked up the coroutine-local data do not look it up twice.
+#[inline]
+pub(crate) fn yield_with_cancel<T: EventSource>(resource: &T, cancel: &'static Cancel) {
     // if cancel detected in user space
     // no need to get into kernel any more
     if unlikely(cancel.is_canceled()) {
@@ -81,10 +90,11 @@ pub fn get_co_para() -> Option<EventResult> {
 /// falls back to [`std::thread::yield_now`].
 #[inline]
 pub fn yield_now() {
-    if unlikely(!is_coroutine()) {
+    let Some(local) = get_co_local_data() else {
         return std::thread::yield_now();
-    }
+    };
+    let cancel = current_cancel_data_from(local);
     let y = Yield {};
     // it's safe to use the stack value here
-    yield_with(&y);
+    yield_with_cancel(&y, cancel);
 }

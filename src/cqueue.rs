@@ -37,7 +37,7 @@ use crate::join::JoinHandle;
 use crate::scoped::spawn_unsafe;
 use crate::sync::Mutex;
 use crate::sync::{AtomicOption, Blocker};
-use crate::yield_now::yield_with;
+use crate::yield_now::yield_with_cancel;
 
 use generator::Error;
 use may_queue::mpsc::Queue;
@@ -147,7 +147,7 @@ impl EventSender<'_> {
         let cancel = current_cancel_data();
         cancel.check_cancel();
         self.extra.store(extra, Ordering::Relaxed);
-        yield_with(self);
+        yield_with_cancel(self, cancel);
     }
 }
 

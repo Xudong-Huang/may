@@ -613,9 +613,17 @@ pub fn is_coroutine() -> bool {
 #[inline]
 pub(crate) fn current_cancel_data() -> &'static Cancel {
     match get_co_local_data() {
-        Some(local) => &(unsafe { &*local.as_ptr() }.get_co().inner.cancel),
+        Some(local) => current_cancel_data_from(local),
         None => panic!("no cancel data, did you call `current_cancel_data()` in thread context?"),
     }
+}
+
+/// Borrow the cancel state for a coroutine-local pointer already looked up.
+#[inline]
+pub(crate) fn current_cancel_data_from(
+    local: std::ptr::NonNull<crate::local::CoroutineLocal>,
+) -> &'static Cancel {
+    &(unsafe { &*local.as_ptr() }.get_co().inner.cancel)
 }
 
 /// Owned access to a coroutine's cancel state.
@@ -650,13 +658,18 @@ pub(crate) fn co_cancel_data(co: &CoroutineImpl) -> CoCancel {
 /// timeout block the current coroutine until it's get unparked
 #[inline]
 fn park_timeout_impl(dur: Option<Duration>) {
-    if crate::likely::unlikely(!is_coroutine()) {
+    let Some(local) = get_co_local_data() else {
         // in thread context we do nothing
         return;
-    }
+    };
 
-    let co_handle = current();
-    co_handle.inner.park.park_timeout(dur).ok();
+    let cancel = current_cancel_data_from(local);
+    let co_handle = unsafe { &*local.as_ptr() }.get_co().clone();
+    co_handle
+        .inner
+        .park
+        .park_timeout_with_cancel(dur, cancel)
+        .ok();
 }
 
 /// block the current coroutine until it's get unparked

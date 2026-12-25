@@ -1,6 +1,8 @@
 use std::cell::Cell;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "io_cancel")]
+use std::sync::atomic::AtomicBool;
 use std::thread;
 
 #[cfg(feature = "io_cancel")]
@@ -137,6 +139,11 @@ pub struct CancelImpl<T: CancelIo> {
     state: AtomicUsize,
     // the io data when the coroutine is suspended
     io: T,
+    // whether `set_io` registered io data that `clear` still needs to clear;
+    // most waits (plain yields, park) never touch the io slot, so `clear` can
+    // skip its atomic exchange when this is false
+    #[cfg(feature = "io_cancel")]
+    io_registered: AtomicBool,
     // other suspended type would register the co itself
     // can't set io and co at the same time!
     // most of the time this is park based API
@@ -155,6 +162,8 @@ impl<T: CancelIo> CancelImpl<T> {
         CancelImpl {
             state: AtomicUsize::new(0),
             io: T::new(),
+            #[cfg(feature = "io_cancel")]
+            io_registered: AtomicBool::new(false),
             co: AtomicOption::none(),
         }
     }
@@ -226,6 +235,7 @@ impl<T: CancelIo> CancelImpl<T> {
     #[cfg(feature = "io_cancel")]
     pub fn set_io(&self, io: T::Data) {
         self.io.set(io);
+        self.io_registered.store(true, Ordering::Release);
         // pair with the fence in `cancel`: the registration must be ordered
         // before the `is_canceled` load that the caller does next
         std::sync::atomic::fence(Ordering::SeqCst);
@@ -242,6 +252,15 @@ impl<T: CancelIo> CancelImpl<T> {
     // clear the cancel io data
     // should be called after io completion
     pub fn clear(&self) {
+        #[cfg(feature = "io_cancel")]
+        {
+            if !self.io_registered.load(Ordering::Acquire) {
+                return;
+            }
+            self.io.clear();
+            self.io_registered.store(false, Ordering::Release);
+        }
+        #[cfg(not(feature = "io_cancel"))]
         self.io.clear();
     }
 }

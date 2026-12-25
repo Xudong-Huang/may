@@ -3,10 +3,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use crate::coroutine_impl::{co_cancel_data, is_coroutine, CoroutineImpl, EventSource};
-use crate::likely::unlikely;
+use crate::coroutine_impl::{
+    co_cancel_data, current_cancel_data_from, CoroutineImpl, EventSource,
+};
+use crate::local::get_co_local_data;
 use crate::scheduler::get_scheduler;
-use crate::yield_now::{get_co_para, yield_with};
+use crate::yield_now::{get_co_para, yield_with_cancel};
 
 struct Sleep {
     dur: Duration,
@@ -36,12 +38,13 @@ impl EventSource for Sleep {
 
 /// block the current coroutine until timeout
 pub fn sleep(dur: Duration) {
-    if unlikely(!is_coroutine()) {
+    let Some(local) = get_co_local_data() else {
         return thread::sleep(dur);
-    }
+    };
 
+    let cancel = current_cancel_data_from(local);
     let sleeper = Sleep { dur };
-    yield_with(&sleeper);
+    yield_with_cancel(&sleeper, cancel);
     // consume the timeout error
     get_co_para();
 }

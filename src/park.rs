@@ -5,13 +5,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cancel::Cancel;
-use crate::coroutine_impl::{co_cancel_data, run_coroutine, CoroutineImpl, EventSource};
+use crate::coroutine_impl::{
+    co_cancel_data, current_cancel_data, run_coroutine, CoroutineImpl, EventSource,
+};
 use crate::scheduler::get_scheduler;
 use crate::sync::atomic_dur::AtomicDuration;
 use crate::sync::delay_drop::{DelayDrop, DropGuard};
 use crate::sync::{AtomicOption, WaitCo};
 use crate::timeout_list::TimeoutHandle;
-use crate::yield_now::{get_co_para, yield_with};
+use crate::yield_now::{get_co_para, yield_with_cancel};
 
 /// The reason a park operation ended without being unparked normally.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -142,6 +144,15 @@ impl Park {
     /// if timeout happens, return Err(ParkError::Timeout)
     /// if cancellation detected, return Err(ParkError::Canceled)
     pub fn park_timeout(&self, dur: Option<Duration>) -> Result<(), ParkError> {
+        self.park_timeout_with_cancel(dur, current_cancel_data())
+    }
+
+    #[inline]
+    pub(crate) fn park_timeout_with_cancel(
+        &self,
+        dur: Option<Duration>,
+        cancel: &'static Cancel,
+    ) -> Result<(), ParkError> {
         // if the state is not set, need to wait
         if !self.check_park() {
             return Ok(());
@@ -154,7 +165,7 @@ impl Park {
 
         // what if the state is set before yield?
         // the subscribe would re-check it
-        yield_with(self);
+        yield_with_cancel(self, cancel);
         // clear the trigger state
         self.check_park();
         // remove timer handle
