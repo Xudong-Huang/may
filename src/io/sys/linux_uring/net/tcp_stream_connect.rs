@@ -71,6 +71,11 @@ impl TcpStreamConnect {
     pub fn done(&mut self) -> io::Result<TcpStream> {
         co_io_result(&self.event_data, self.is_coroutine)?;
         let stream = self.stream.take().expect("connect waiter already finished");
+        // Check SO_ERROR as an extra safeguard in case the CQE completed with
+        // 0 while an asynchronous connect failure was left on the socket.
+        if let Some(e) = stream.take_error()? {
+            return Err(e);
+        }
         let stream: std::net::TcpStream = stream.into();
         let io_data = self
             .io_data
