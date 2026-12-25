@@ -21,9 +21,12 @@ used standalone.
 | [`mpsc_list_v1`](src/mpsc_list_v1.rs) | Multi-producer, single consumer | `Sender`, `Receiver`, removable `Entry` | Linked list with `Entry::remove`, `Receiver::pop_if`, `peek_with` |
 | [`atomic_option`](src/atomic_option.rs) | — | — | Lock-free `AtomicOption<T>` slot (`some`, `store`, `take`, `swap`, `clear`) |
 
-All queues are unbounded and store values in linked blocks. `bulk_pop` returns a
-`SmallVec<[T; BLOCK_SIZE]>` holding up to one block's worth of values inline, so
-calling it with a large `T` on a small stack can use significant stack space.
+All queues are unbounded and store values in linked blocks. `Queue::new` is a
+`const fn` across `spsc`, `mpsc`, `spmc`, and `mpmc` — blocks are allocated
+lazily on the first `push`, so queues can be placed in `static`s with zero
+allocation if never pushed to. `bulk_pop` returns a `SmallVec<[T; BLOCK_SIZE]>`
+holding up to one block's worth of values inline, so calling it with a large
+`T` on a small stack can use significant stack space.
 
 ## Quick start
 

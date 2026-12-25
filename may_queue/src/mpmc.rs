@@ -274,20 +274,15 @@ impl<T> RefUnwindSafe for Queue<T> {}
 
 impl<T> Queue<T> {
     /// create an mpmc queue
-    pub fn new() -> Self {
-        let init_block = BlockNode::new(0);
-        let next_block = BlockNode::new(BLOCK_SIZE);
-        unsafe {
-            (&*init_block).next.store(next_block, Ordering::Relaxed);
-        }
+    pub const fn new() -> Self {
         Queue {
             head: CachePadded::new(Head {
                 index: AtomicUsize::new(0),
-                block: AtomicPtr::new(init_block),
+                block: AtomicPtr::new(ptr::null_mut()),
                 start: AtomicUsize::new(0),
             }),
             tail: CachePadded::new(Tail {
-                ptr: AtomicPtr::new(pack(init_block, 0)),
+                ptr: AtomicPtr::new(ptr::null_mut()),
                 start: AtomicUsize::new(0),
             }),
             _marker: PhantomData,
@@ -332,6 +327,39 @@ impl<T> Queue<T> {
                 backoff.spin();
                 tail = self.tail.ptr.load(Ordering::Acquire);
                 continue;
+            }
+
+            if tail.is_null() {
+                std::hint::cold_path();
+                let init_lock = ptr::without_provenance_mut(SWITCH);
+                match self.tail.ptr.compare_exchange_weak(
+                    ptr::null_mut(),
+                    init_lock,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        let init_block = BlockNode::new(0);
+                        let next_block = BlockNode::new(BLOCK_SIZE);
+                        unsafe {
+                            (&*init_block).next.store(next_block, Ordering::Relaxed);
+                        }
+                        self.head.block.store(init_block, Ordering::Release);
+                        // Claim slot 0 immediately before releasing the init lock.
+                        self.tail.ptr.store(pack(init_block, 1), Ordering::Release);
+                        let block = unsafe { &*init_block };
+                        let spare = BlockNode::new(2 * BLOCK_SIZE);
+                        debug_assert!(block.spare.load(Ordering::Relaxed).is_null());
+                        block.spare.store(spare, Ordering::Release);
+                        block.set(0, v);
+                        return;
+                    }
+                    Err(old) => {
+                        tail = old;
+                        backoff.spin();
+                        continue;
+                    }
+                }
             }
 
             let (block_ptr, id) = unpack(tail);
@@ -408,6 +436,16 @@ impl<T> Queue<T> {
             let head_index = head & HEAD_INDEX_MASK;
             let id = head_index & BLOCK_MASK;
             let block_ptr = self.head.block.load(Ordering::Acquire);
+            if block_ptr.is_null() {
+                std::hint::cold_path();
+                let tail = self.tail.ptr.load(Ordering::Acquire);
+                if tail.is_null() {
+                    return None;
+                }
+                backoff.snooze();
+                head = self.head.index.load(Ordering::Acquire);
+                continue;
+            }
             if flags == 0 {
                 let tail = self.tail.ptr.load(Ordering::Acquire);
                 if tail.addr() & SWITCH != 0 {
@@ -490,6 +528,16 @@ impl<T> Queue<T> {
             let head_index = head & HEAD_INDEX_MASK;
             let id = head_index & BLOCK_MASK;
             let head_block_ptr = self.head.block.load(Ordering::Acquire);
+            if head_block_ptr.is_null() {
+                std::hint::cold_path();
+                let tail = self.tail.ptr.load(Ordering::Acquire);
+                if tail.is_null() {
+                    return SmallVec::new();
+                }
+                backoff.snooze();
+                head = self.head.index.load(Ordering::Acquire);
+                continue;
+            }
             let end_id = if flags != 0 {
                 BLOCK_SIZE
             } else {
@@ -661,6 +709,26 @@ mod tests {
         is_debug::<Queue<*mut ()>>();
         is_unwind::<Queue<*mut ()>>();
         is_unwind::<Queue<&'static mut ()>>();
+    }
+
+    #[test]
+    fn const_new_and_empty_ops() {
+        static STATIC_Q: Queue<usize> = Queue::new();
+        assert!(STATIC_Q.is_empty());
+        assert_eq!(STATIC_Q.len(), 0);
+        assert_eq!(STATIC_Q.pop(), None);
+        assert!(STATIC_Q.bulk_pop().is_empty());
+
+        STATIC_Q.push(42);
+        assert_eq!(STATIC_Q.len(), 1);
+        assert!(!STATIC_Q.is_empty());
+        assert_eq!(STATIC_Q.pop(), Some(42));
+        assert!(STATIC_Q.is_empty());
+
+        let q = const { Queue::<usize>::new() };
+        assert_eq!(q.pop(), None);
+        assert!(q.bulk_pop().is_empty());
+        drop(q);
     }
 
     #[test]

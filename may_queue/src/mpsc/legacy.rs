@@ -196,7 +196,7 @@ struct Head<T> {
 }
 
 impl<T> Head<T> {
-    fn new(block: *mut BlockNode<T>) -> Self {
+    const fn new(block: *mut BlockNode<T>) -> Self {
         Head {
             index: AtomicUsize::new(0),
             block: AtomicPtr::new(block),
@@ -242,16 +242,11 @@ impl<T> std::panic::RefUnwindSafe for Queue<T> {}
 
 impl<T> Queue<T> {
     /// create an mpsc queue
-    pub fn new() -> Self {
-        let init_block = BlockNode::new(0);
-        let next_block = BlockNode::new(BLOCK_SIZE);
-        unsafe { &*init_block }
-            .next
-            .store(next_block, Ordering::Relaxed);
+    pub const fn new() -> Self {
         Queue {
-            head: Head::new(init_block),
+            head: Head::new(ptr::null_mut()),
             tail: CachePadded::new(Tail {
-                ptr: AtomicPtr::new(init_block),
+                ptr: AtomicPtr::new(ptr::null_mut()),
                 block_start: AtomicUsize::new(0),
             }),
             _marker: PhantomData,
@@ -284,10 +279,39 @@ impl<T> Queue<T> {
         let mut tail = self.tail.ptr.load(Ordering::Acquire);
 
         loop {
-            // Clear the switch bit so the expected value matches only when
-            // no producer is at a block boundary; a CAS against a switched
-            // tail fails and retries.
-            tail = tail.map_addr(|a| a & !TAIL_SWITCH);
+            if tail.addr() & TAIL_SWITCH != 0 {
+                backoff.spin();
+                tail = self.tail.ptr.load(Ordering::Acquire);
+                continue;
+            }
+            if tail.is_null() {
+                std::hint::cold_path();
+                let init_lock = ptr::without_provenance_mut(TAIL_SWITCH);
+                match self.tail.ptr.compare_exchange_weak(
+                    ptr::null_mut(),
+                    init_lock,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        let init_block = BlockNode::new(0);
+                        let next_block = BlockNode::new(BLOCK_SIZE);
+                        unsafe { &*init_block }
+                            .next
+                            .store(next_block, Ordering::Relaxed);
+                        self.head.block.store(init_block, Ordering::Release);
+                        self.tail.ptr.store(pack(init_block, 1), Ordering::Release);
+                        Self::ensure_next_next(next_block);
+                        unsafe { &*init_block }.set(0, v);
+                        return;
+                    }
+                    Err(old) => {
+                        tail = old;
+                        backoff.spin();
+                        continue;
+                    }
+                }
+            }
             // the block may be stale, only dereference it after the CAS succeeds
             let (block_ptr, id) = unpack(tail);
 
@@ -373,7 +397,20 @@ impl<T> Queue<T> {
     /// includes `pop` and `bulk_pop`). The head position is updated with
     /// unsynchronized loads and stores.
     pub unsafe fn pop(&self) -> Option<T> {
-        let head_ptr = unsafe { self.head.block.unsync_load() };
+        let mut head_ptr = unsafe { self.head.block.unsync_load() };
+        if head_ptr.is_null() {
+            std::hint::cold_path();
+            loop {
+                if self.tail.ptr.load(Ordering::Acquire).is_null() {
+                    return None;
+                }
+                head_ptr = self.head.block.load(Ordering::Acquire);
+                if !head_ptr.is_null() {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
         let head = unsafe { &*head_ptr };
         let pop_index = unsafe { self.head.index.unsync_load() };
         let id = pop_index & BLOCK_MASK;
@@ -480,7 +517,20 @@ impl<T> Queue<T> {
     /// unsynchronized loads and stores.
     pub unsafe fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         let pop_index = unsafe { self.head.index.unsync_load() };
-        let head_ptr = unsafe { self.head.block.unsync_load() };
+        let mut head_ptr = unsafe { self.head.block.unsync_load() };
+        if head_ptr.is_null() {
+            std::hint::cold_path();
+            loop {
+                if self.tail.ptr.load(Ordering::Acquire).is_null() {
+                    return SmallVec::new();
+                }
+                head_ptr = self.head.block.load(Ordering::Acquire);
+                if !head_ptr.is_null() {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
         let v = unsafe { self.fast_bulk_pop(pop_index, head_ptr) };
         if !v.is_empty() {
             return v;
@@ -551,13 +601,27 @@ impl<T> Queue<T> {
     /// while the returned reference is held.
     #[inline]
     pub unsafe fn peek(&self) -> Option<&T> {
+        let mut head_ptr = unsafe { self.head.block.unsync_load() };
+        if head_ptr.is_null() {
+            std::hint::cold_path();
+            loop {
+                if self.tail.ptr.load(Ordering::Acquire).is_null() {
+                    return None;
+                }
+                head_ptr = self.head.block.load(Ordering::Acquire);
+                if !head_ptr.is_null() {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
         let pop_index = unsafe { self.head.index.unsync_load() };
         let push_index = self.push_index();
         if pop_index >= push_index {
             return None;
         }
 
-        let head = unsafe { &*self.head.block.unsync_load() };
+        let head = unsafe { &*head_ptr };
         Some(unsafe { head.peek(pop_index & BLOCK_MASK) })
     }
 }
@@ -576,6 +640,9 @@ impl<T> Drop for Queue<T> {
         let tail = self.tail.ptr.load(Ordering::Acquire);
         let (block, _id) = unpack(tail);
         assert_eq!(block, head);
+        if block.is_null() {
+            return;
+        }
 
         let next_block = unsafe { &*block }.next.load(Ordering::Acquire);
         assert!(!next_block.is_null());

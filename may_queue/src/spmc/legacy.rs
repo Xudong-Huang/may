@@ -192,16 +192,15 @@ impl<T> RefUnwindSafe for Queue<T> {}
 
 impl<T> Queue<T> {
     /// create an spmc queue
-    pub fn new() -> Self {
-        let init_block = BlockNode::<T>::new(0);
+    pub const fn new() -> Self {
         Queue {
             head: CachePadded::new(Head {
-                ptr: AtomicPtr::new(pack(init_block, 0)),
+                ptr: AtomicPtr::new(ptr::null_mut()),
                 start: AtomicUsize::new(0),
             }),
             tail: CachePadded::new(Tail {
                 index: AtomicUsize::new(0),
-                block: AtomicPtr::new(init_block),
+                block: AtomicPtr::new(ptr::null_mut()),
             }),
             _marker: PhantomData,
         }
@@ -221,7 +220,14 @@ impl<T> Queue<T> {
     pub unsafe fn push(&self, v: T) {
         // SAFETY: the caller guarantees there is no concurrent producer, and
         // all previous producer mutations happened-before this call.
-        let tail = unsafe { &*self.tail.block.unsync_load() };
+        let mut tail_ptr = unsafe { self.tail.block.unsync_load() };
+        if tail_ptr.is_null() {
+            std::hint::cold_path();
+            tail_ptr = BlockNode::new(0);
+            self.head.ptr.store(pack(tail_ptr, 0), Ordering::Release);
+            self.tail.block.store(tail_ptr, Ordering::Relaxed);
+        }
+        let tail = unsafe { &*tail_ptr };
         let push_index = unsafe { self.tail.index.unsync_load() };
         // store the data
         tail.set(push_index, v);
@@ -291,6 +297,17 @@ impl<T> Queue<T> {
         loop {
             head = head.map_addr(|a| a & !HEAD_SWITCH);
             let (block, id) = unpack(head);
+            if block.is_null() {
+                std::hint::cold_path();
+                if push_index == 0 {
+                    return None;
+                }
+                backoff.snooze();
+                head = self.head.ptr.load(Ordering::Acquire);
+                push_index = self.tail.index.load(Ordering::Acquire);
+                tail_block = self.tail.block.load(Ordering::Acquire);
+                continue;
+            }
             if std::ptr::eq(block, tail_block) && id >= (push_index & BLOCK_MASK) {
                 return None;
             }
@@ -441,6 +458,16 @@ impl<T> Queue<T> {
         'outer: loop {
             head = head.map_addr(|a| a & !HEAD_SWITCH);
             let (block, id) = unpack(head);
+            if block.is_null() {
+                std::hint::cold_path();
+                if push_index == 0 {
+                    return SmallVec::new();
+                }
+                head = self.head.ptr.load(Ordering::Acquire);
+                push_index = self.tail.index.load(Ordering::Acquire);
+                tail_block = self.tail.block.load(Ordering::Acquire);
+                continue 'outer;
+            }
             let push_id = push_index & BLOCK_MASK;
             // empty: the head is in the tail block and has caught up with
             // the push index
@@ -591,6 +618,8 @@ impl<T> Drop for Queue<T> {
 
         let tail = self.tail.block.load(Ordering::Acquire);
         assert_eq!(block, tail);
-        let _unused_block = unsafe { Box::from_raw(block) };
+        if !block.is_null() {
+            let _unused_block = unsafe { Box::from_raw(block) };
+        }
     }
 }

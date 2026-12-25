@@ -10,7 +10,6 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::panic::{RefUnwindSafe, UnwindSafe};
-#[cfg(feature = "inner_cache")]
 use std::ptr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -123,7 +122,7 @@ struct Position<T> {
 }
 
 impl<T> Position<T> {
-    fn new(block: *mut BlockNode<T>) -> Self {
+    const fn new(block: *mut BlockNode<T>) -> Self {
         Position {
             index: AtomicUsize::new(0),
             block: AtomicPtr::new(block),
@@ -173,15 +172,14 @@ impl<T> RefUnwindSafe for Queue<T> {}
 
 impl<T> Queue<T> {
     /// create a spsc queue
-    pub fn new() -> Self {
-        let init_block = BlockNode::<T>::new();
+    pub const fn new() -> Self {
         Queue {
-            head: Position::new(init_block).into(),
-            tail: Position::new(init_block).into(),
+            head: CachePadded::new(Position::new(ptr::null_mut())),
+            tail: CachePadded::new(Position::new(ptr::null_mut())),
             #[cfg(feature = "inner_cache")]
-            first: AtomicPtr::new(init_block),
+            first: AtomicPtr::new(ptr::null_mut()),
             #[cfg(feature = "inner_cache")]
-            last_head: AtomicPtr::new(init_block),
+            last_head: AtomicPtr::new(ptr::null_mut()),
 
             _marker: PhantomData,
             _not_sync: PhantomData,
@@ -216,7 +214,19 @@ impl<T> Queue<T> {
 
     /// push a value to the queue
     pub fn push(&self, v: T) {
-        let tail = unsafe { &*self.tail.block.unsync_load() };
+        let mut tail_ptr = unsafe { self.tail.block.unsync_load() };
+        if tail_ptr.is_null() {
+            std::hint::cold_path();
+            tail_ptr = BlockNode::new();
+            self.head.block.store(tail_ptr, Ordering::Release);
+            self.tail.block.store(tail_ptr, Ordering::Relaxed);
+            #[cfg(feature = "inner_cache")]
+            {
+                self.first.store(tail_ptr, Ordering::Relaxed);
+                self.last_head.store(tail_ptr, Ordering::Relaxed);
+            }
+        }
+        let tail = unsafe { &*tail_ptr };
         let push_index = unsafe { self.tail.index.unsync_load() };
         // store the data
         tail.set(push_index, v);
@@ -544,6 +554,9 @@ impl<T> Drop for Queue<T> {
         let head = self.head.block.load(Ordering::Relaxed);
         let tail = self.tail.block.load(Ordering::Relaxed);
         assert_eq!(head, tail);
+        if head.is_null() {
+            return;
+        }
 
         #[cfg(feature = "inner_cache")]
         let mut first = self.first.load(Ordering::Relaxed);

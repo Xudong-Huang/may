@@ -173,7 +173,7 @@ struct Head<T> {
 }
 
 impl<T> Head<T> {
-    fn new(block: *mut BlockNode<T>) -> Self {
+    const fn new(block: *mut BlockNode<T>) -> Self {
         Head {
             index: AtomicUsize::new(0),
             block: AtomicPtr::new(block),
@@ -223,17 +223,12 @@ impl<T> std::panic::RefUnwindSafe for Queue<T> {}
 
 impl<T> Queue<T> {
     /// create an mpsc queue
-    pub fn new() -> Self {
-        let init_block = BlockNode::new();
-        let next_block = BlockNode::new();
-        unsafe { &*init_block }
-            .next
-            .store(next_block, Ordering::Relaxed);
+    pub const fn new() -> Self {
         Queue {
-            head: Head::new(init_block),
+            head: Head::new(ptr::null_mut()),
             tail: Tail {
-                index: AtomicUsize::new(0).into(),
-                block: AtomicPtr::new(init_block).into(),
+                index: CachePadded::new(AtomicUsize::new(0)),
+                block: CachePadded::new(AtomicPtr::new(ptr::null_mut())),
             },
             _marker: PhantomData,
         }
@@ -278,6 +273,37 @@ impl<T> Queue<T> {
             if block_start != cached_block_start {
                 block_ptr = self.tail.block.load(Ordering::Acquire);
                 cached_block_start = block_start;
+            }
+            if block_ptr.is_null() {
+                std::hint::cold_path();
+                let id = tail_index & BLOCK_MASK;
+                let new_index = (tail_index + 1) & INDEX_MASK;
+                match self.tail.index.compare_exchange_weak(
+                    tail_index,
+                    tail_index | TAIL_SWITCH,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        let init_block = BlockNode::new();
+                        let next_block = BlockNode::new();
+                        unsafe { &*init_block }
+                            .next
+                            .store(next_block, Ordering::Relaxed);
+                        self.head.block.store(init_block, Ordering::Release);
+                        self.tail.block.store(init_block, Ordering::Relaxed);
+                        self.tail.index.store(new_index, Ordering::Release);
+                        Self::ensure_next_next(next_block);
+                        unsafe { &*init_block }.set(id, v);
+                        return;
+                    }
+                    Err(old) => {
+                        tail_index = old;
+                        cached_block_start = usize::MAX;
+                        backoff.spin();
+                        continue;
+                    }
+                }
             }
             let id = tail_index & BLOCK_MASK;
             // Wrap within `0..TAIL_SWITCH`. Because BLOCK_SIZE divides
@@ -339,9 +365,23 @@ impl<T> Queue<T> {
     /// includes `pop` and `bulk_pop`). The head position is updated with
     /// unsynchronized loads and stores.
     pub unsafe fn pop(&self) -> Option<T> {
-        let head_ptr = unsafe { self.head.block.unsync_load() };
-        let head = unsafe { &*head_ptr };
+        let mut head_ptr = unsafe { self.head.block.unsync_load() };
         let pop_index = unsafe { self.head.index.unsync_load() };
+        if head_ptr.is_null() {
+            std::hint::cold_path();
+            loop {
+                let tail_idx = self.tail.index.load(Ordering::Acquire);
+                if tail_idx & TAIL_SWITCH == 0 && (tail_idx & INDEX_MASK) == pop_index {
+                    return None;
+                }
+                head_ptr = self.head.block.load(Ordering::Acquire);
+                if !head_ptr.is_null() {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
+        let head = unsafe { &*head_ptr };
         let id = pop_index & BLOCK_MASK;
 
         // get the data
@@ -447,7 +487,21 @@ impl<T> Queue<T> {
     /// unsynchronized loads and stores.
     pub unsafe fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         let pop_index = unsafe { self.head.index.unsync_load() };
-        let head_ptr = unsafe { self.head.block.unsync_load() };
+        let mut head_ptr = unsafe { self.head.block.unsync_load() };
+        if head_ptr.is_null() {
+            std::hint::cold_path();
+            loop {
+                let tail_idx = self.tail.index.load(Ordering::Acquire);
+                if tail_idx & TAIL_SWITCH == 0 && (tail_idx & INDEX_MASK) == pop_index {
+                    return SmallVec::new();
+                }
+                head_ptr = self.head.block.load(Ordering::Acquire);
+                if !head_ptr.is_null() {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
         let v = unsafe { self.fast_bulk_pop(pop_index, head_ptr) };
         if !v.is_empty() {
             return v;
@@ -523,12 +577,27 @@ impl<T> Queue<T> {
     #[inline]
     pub unsafe fn peek(&self) -> Option<&T> {
         let pop_index = unsafe { self.head.index.unsync_load() };
+        let mut head_ptr = unsafe { self.head.block.unsync_load() };
+        if head_ptr.is_null() {
+            std::hint::cold_path();
+            loop {
+                let tail_idx = self.tail.index.load(Ordering::Acquire);
+                if tail_idx & TAIL_SWITCH == 0 && (tail_idx & INDEX_MASK) == pop_index {
+                    return None;
+                }
+                head_ptr = self.head.block.load(Ordering::Acquire);
+                if !head_ptr.is_null() {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
         let push_index = self.push_index();
         if pop_index == push_index {
             return None;
         }
 
-        let head = unsafe { &*self.head.block.unsync_load() };
+        let head = unsafe { &*head_ptr };
         Some(unsafe { head.peek(pop_index & BLOCK_MASK) })
     }
 }
@@ -547,6 +616,9 @@ impl<T> Drop for Queue<T> {
         let head = self.head.block.load(Ordering::Acquire);
         let tail = self.tail.block.load(Ordering::Acquire);
         assert_eq!(tail, head);
+        if head.is_null() {
+            return;
+        }
 
         let next_block = unsafe { &*head }.next.load(Ordering::Acquire);
         assert!(!next_block.is_null());

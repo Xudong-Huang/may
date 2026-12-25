@@ -178,19 +178,16 @@ impl<T> RefUnwindSafe for Queue<T> {}
 
 impl<T> Queue<T> {
     /// create an spmc queue
-    pub fn new() -> Self {
-        let init_block = BlockNode::<T>::new();
+    pub const fn new() -> Self {
         Queue {
-            head: Head {
+            head: CachePadded::new(Head {
                 index: AtomicUsize::new(0),
-                block: AtomicPtr::new(init_block),
-            }
-            .into(),
-            tail: Tail {
+                block: AtomicPtr::new(ptr::null_mut()),
+            }),
+            tail: CachePadded::new(Tail {
                 index: AtomicUsize::new(0),
-                block: AtomicPtr::new(init_block),
-            }
-            .into(),
+                block: AtomicPtr::new(ptr::null_mut()),
+            }),
             _marker: PhantomData,
         }
     }
@@ -210,7 +207,13 @@ impl<T> Queue<T> {
         // SAFETY: the caller guarantees there is no concurrent producer, and
         // all previous producer mutations happened-before this call.
         let push_index = unsafe { self.tail.index.unsync_load() };
-        let block_ptr = unsafe { self.tail.block.unsync_load() };
+        let mut block_ptr = unsafe { self.tail.block.unsync_load() };
+        if block_ptr.is_null() {
+            std::hint::cold_path();
+            block_ptr = BlockNode::new();
+            self.head.block.store(block_ptr, Ordering::Release);
+            self.tail.block.store(block_ptr, Ordering::Relaxed);
+        }
         let block = unsafe { &*block_ptr };
         let id = push_index & BLOCK_MASK;
         // store the data
@@ -395,7 +398,9 @@ impl<T> Drop for Queue<T> {
         let block = self.head.block.load(Ordering::Relaxed);
         let tail_block = self.tail.block.load(Ordering::Relaxed);
         assert_eq!(block, tail_block);
-        let _unused_block = unsafe { Box::from_raw(block) };
+        if !block.is_null() {
+            let _unused_block = unsafe { Box::from_raw(block) };
+        }
     }
 }
 

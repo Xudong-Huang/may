@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Make `Queue::new` a `const fn` across `spsc`, `mpsc` (legacy and ring), `spmc` (legacy and ring), and `mpmc`, deferring block allocation until the first `push` (with `std::hint::cold_path()` hints on the lazy-init branches) so queues can be constructed in `const`/`static` items with zero allocation if unused
 - In `mpsc` `pop`/`bulk_pop` (legacy and ring backends), spin briefly on the head slot's ready flag before consulting the tail index so a just-claimed slot resolves without loading the producer's hot tail cache line; this removes a cross-core transfer per push when the consumer chases the producer (1p1c)
 
 ## [0.3.1] - 2026-12-22
