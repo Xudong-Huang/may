@@ -672,7 +672,9 @@ pub fn park_timeout(dur: Duration) {
 }
 
 /// run the coroutine
-#[inline]
+// This is called for every resumed coroutine from the scheduler worker loop;
+// keep it inlined even when LTO's inline heuristics would prefer otherwise.
+#[inline(always)]
 pub(crate) fn run_coroutine(mut co: CoroutineImpl) {
     match co.resume() {
         Some(ev) => ev.subscribe(co),
