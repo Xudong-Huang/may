@@ -67,6 +67,12 @@ const BULK_BATCH: usize = 64;
 /// Check the queue length for backpressure once every this many pushes.
 const LEN_CHECK_INTERVAL: u64 = 1000;
 
+/// Poll iterations to spin before backing off with a sleep.
+const SPIN_LIMIT: usize = 64;
+
+/// Sleep interval once the spin budget is exhausted.
+const SLEEP_BACKOFF: Duration = Duration::from_micros(50);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackendKind {
     May,
@@ -454,12 +460,15 @@ fn validate_item(item: &Item, producers: usize, queue: &Backend<Item>) {
     }
 }
 
+/// Backoff for poll loops: spin briefly, then sleep. Sleeping after the spin
+/// budget avoids hammering `len()`: repeated head/tail loads from waiting
+/// threads contend with active workers and can dominate the whole run.
 #[inline]
-fn spin_or_yield(streak: usize) {
-    if streak < 64 {
+fn wait_backoff(streak: usize) {
+    if streak < SPIN_LIMIT {
         std::hint::spin_loop();
     } else {
-        thread::yield_now();
+        thread::sleep(SLEEP_BACKOFF);
     }
 }
 
@@ -495,7 +504,7 @@ fn producer_worker(shared: Arc<Shared>, idx: usize, producer: usize, seed: u64) 
                 if shared.stopping() || shared.stop_producers.load(Ordering::Relaxed) {
                     break;
                 }
-                spin_or_yield(wait_streak);
+                wait_backoff(wait_streak);
                 wait_streak = wait_streak.saturating_add(1);
             }
         }
@@ -549,7 +558,7 @@ fn consumer_worker(shared: Arc<Shared>, idx: usize, consumer: usize, seed: u64) 
                         break;
                     }
                 }
-                spin_or_yield(empty_streak);
+                wait_backoff(empty_streak);
                 continue;
             }
             empty_streak = 0;
@@ -594,7 +603,7 @@ fn consumer_worker(shared: Arc<Shared>, idx: usize, consumer: usize, seed: u64) 
                             break;
                         }
                     }
-                    spin_or_yield(empty_streak);
+                    wait_backoff(empty_streak);
                     continue;
                 }
             }
