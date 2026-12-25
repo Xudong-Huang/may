@@ -24,13 +24,13 @@ use std::time::Duration;
 
 use super::semphore::WaitStatus;
 use super::Semaphore;
-use crossbeam::queue::SegQueue;
+use may_queue::mpmc::Queue;
 
 /// /////////////////////////////////////////////////////////////////////////////
 /// InnerQueue
 /// /////////////////////////////////////////////////////////////////////////////
 struct InnerQueue<T> {
-    queue: SegQueue<T>,
+    queue: Queue<T>,
     // thread/coroutine for wake up
     sem: Semaphore,
     // The number of tx channels which are currently using this queue.
@@ -42,7 +42,7 @@ struct InnerQueue<T> {
 impl<T> InnerQueue<T> {
     pub fn new() -> InnerQueue<T> {
         InnerQueue {
-            queue: SegQueue::new(),
+            queue: Queue::new(),
             sem: Semaphore::new(0),
             tx_ports: AtomicUsize::new(1),
             rx_ports: AtomicUsize::new(1),

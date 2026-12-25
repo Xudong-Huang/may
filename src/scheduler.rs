@@ -7,7 +7,7 @@ use std::sync::Once;
 use std::thread;
 use std::time::Duration;
 
-use crossbeam::utils::CachePadded;
+use crossbeam_utils::CachePadded;
 
 use crate::config::config;
 use crate::coroutine_impl::{run_coroutine, CoroutineImpl};

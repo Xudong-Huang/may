@@ -79,7 +79,7 @@ impl Barrier {
     /// ```
     #[must_use]
     #[inline]
-    pub fn new(n: usize) -> Barrier {
+    pub const fn new(n: usize) -> Barrier {
         Barrier {
             lock: Mutex::new(BarrierState {
                 count: 0,

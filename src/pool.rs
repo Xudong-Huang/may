@@ -2,14 +2,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::config::config;
 use crate::coroutine_impl::CoroutineImpl;
-use crossbeam::queue::SegQueue;
 use generator::Gn;
+use may_queue::mpmc::Queue;
 
 /// the raw coroutine pool, with stack and register prepared
 /// you need to tack care of the local storage
 pub struct CoroutinePool {
     // the pool must support mpmc operation!
-    pool: SegQueue<CoroutineImpl>,
+    pool: Queue<CoroutineImpl>,
     size: AtomicUsize,
 }
 
@@ -22,7 +22,7 @@ impl CoroutinePool {
 
     pub fn new() -> Self {
         let capacity = config().get_pool_capacity();
-        let pool = SegQueue::new();
+        let pool = Queue::new();
         for _ in 0..capacity {
             let co = Self::create_dummy_coroutine();
             pool.push(co);

@@ -10,7 +10,7 @@
 //! * [`WaitQueue`]: a FIFO waiter queue on top of `SyncBlocker`, shared by the
 //!   `Mutex` and `RwLock` lock paths.
 
-use crossbeam::queue::SegQueue;
+use may_queue::mpmc::Queue;
 use parking_lot::{Condvar, Mutex};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -402,7 +402,7 @@ impl SyncBlocker {
 /// paths. The queue itself allocates on first push, so a `const fn new` lock
 /// does not allocate until it is first contended.
 pub(crate) struct WaitQueue {
-    to_wake: SegQueue<Arc<SyncBlocker>>,
+    to_wake: Queue<Arc<SyncBlocker>>,
     // number of waiters plus the owner: 0 when the lock is free
     cnt: AtomicUsize,
 }
@@ -410,7 +410,7 @@ pub(crate) struct WaitQueue {
 impl WaitQueue {
     pub const fn new() -> Self {
         WaitQueue {
-            to_wake: SegQueue::new(),
+            to_wake: Queue::new(),
             cnt: AtomicUsize::new(0),
         }
     }

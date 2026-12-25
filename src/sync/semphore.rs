@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use super::blocking::{cancel_pending, SyncBlocker};
 use crate::cancel::trigger_cancel_panic;
 use crate::park::ParkError;
-use crossbeam::queue::SegQueue;
+use may_queue::mpmc::Queue;
 
 /// Alias for [`Semaphore`] using the conventional spelling.
 pub type Semphore = Semaphore;
@@ -51,7 +51,7 @@ pub struct Semaphore {
     // how many permits are available; only `try_wait` decrements it
     cnt: AtomicIsize,
     // the waiting blocker list, must be mpmc
-    to_wake: SegQueue<Arc<SyncBlocker>>,
+    to_wake: Queue<Arc<SyncBlocker>>,
 }
 
 /// Result of [`Semphore::wait_timeout_until`].
@@ -66,10 +66,10 @@ pub(crate) enum WaitStatus {
 
 impl Semaphore {
     /// create a semphore with the initial value
-    pub fn new(init: usize) -> Self {
+    pub const fn new(init: usize) -> Self {
         assert!(init < isize::MAX as usize);
         Semaphore {
-            to_wake: SegQueue::new(),
+            to_wake: Queue::new(),
             cnt: AtomicIsize::new(init as isize),
         }
     }

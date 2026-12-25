@@ -12,11 +12,7 @@ readme = "README.md"
 keywords = ["coroutine", "async", "multi-thread"]
 categories = ["concurrency"]
 build = "build.rs"
-exclude = [
-    ".gitignore",
-    "benches/**/*",
-    "docs/**/*",
-]
+exclude = [".gitignore", "benches/**/*", "docs/**/*"]
 
 [package.metadata.docs.rs]
 # Document the Linux io_uring backend as well; it is opt-in for builds but its
@@ -26,13 +22,15 @@ features = ["io_uring"]
 [dependencies]
 log = "0.4"
 smallvec = "1"
-crossbeam = "0.8"
 generator = "0.8.17"
-may_queue = "0.3"
+may_queue = "0.3.1"
 parking_lot = "0.13"
 core_affinity = "0.8"
+crossbeam-utils = "0.8"
+
 socket2 = { version = "0.6", features = ["all"] }
 fastrand = { version = "2.0", optional = true }
+crossbeam-deque = { version = "0.8", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", features = ["event", "socket"] }
@@ -72,8 +70,7 @@ io_cancel = []
 io_timeout = []
 io_uring = ["dep:io-uring", "dep:rcu_cell"]
 work_steal = ["dep:fastrand"]
-crossbeam_queue_steal = ["work_steal"]
-
+crossbeam_queue_steal = ["work_steal", "dep:crossbeam-deque"]
 
 [profile.release]
 lto = true

@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::blocking::{cancel_pending, SyncBlocker};
 use crate::cancel::trigger_cancel_panic;
 use crate::park::ParkError;
-use crossbeam::queue::SegQueue;
+use may_queue::mpmc::Queue;
 
 /// SyncFlag primitive
 ///
@@ -47,22 +47,22 @@ pub struct SyncFlag {
     // fired (the "true" state)
     cnt: AtomicIsize,
     // the waiting blocker list, must be mpmc
-    to_wake: SegQueue<Arc<SyncBlocker>>,
+    to_wake: Queue<Arc<SyncBlocker>>,
 }
 
 impl Default for SyncFlag {
     fn default() -> Self {
-        SyncFlag {
-            to_wake: SegQueue::new(),
-            cnt: AtomicIsize::new(0),
-        }
+        Self::new()
     }
 }
 
 impl SyncFlag {
     /// create a SyncFlag with the initial value
-    pub fn new() -> Self {
-        Default::default()
+    pub const fn new() -> Self {
+        Self {
+            to_wake: Queue::new(),
+            cnt: AtomicIsize::new(0),
+        }
     }
 
     // Wake every waiter. `fire` is level-triggered (`cnt` is set to

@@ -1,6 +1,6 @@
 //! compatible with std::sync::condvar except for both thread and coroutine
 //! please ref the doc from std::sync::condvar
-use crossbeam::queue::SegQueue;
+use may_queue::mpmc::Queue;
 
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -43,7 +43,7 @@ pub struct Condvar {
     // (waking the first live waiter is a permitted spurious wakeup). This
     // forwards a notification that raced with the departure, and keeps a
     // rarely-notified condvar from retaining one blocker per timed-out wait.
-    to_wake: SegQueue<Arc<SyncBlocker>>,
+    to_wake: Queue<Arc<SyncBlocker>>,
     // used to verify the same mutex instance
     mutex: AtomicUsize,
 }
@@ -52,7 +52,7 @@ impl Condvar {
     /// Create a new condition variable ready to be waited on and notified.
     pub const fn new() -> Condvar {
         Condvar {
-            to_wake: SegQueue::new(),
+            to_wake: Queue::new(),
             mutex: AtomicUsize::new(0),
         }
     }

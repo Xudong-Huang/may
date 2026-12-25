@@ -1,4 +1,4 @@
-use crossbeam::deque::{Stealer, Worker};
+use crossbeam_deque::{Stealer, Worker};
 
 pub struct Local<T>(Worker<T>);
 impl<T> Local<T> {
@@ -27,9 +27,9 @@ impl<T> Steal<T> {
     pub fn steal_into(&self, target: &Local<T>) -> Option<T> {
         loop {
             match self.0.steal_batch_and_pop(&target.0) {
-                crossbeam::deque::Steal::Empty => return None,
-                crossbeam::deque::Steal::Success(v) => return Some(v),
-                crossbeam::deque::Steal::Retry => {}
+                crossbeam_deque::Steal::Empty => return None,
+                crossbeam_deque::Steal::Success(v) => return Some(v),
+                crossbeam_deque::Steal::Retry => {}
             }
         }
     }
