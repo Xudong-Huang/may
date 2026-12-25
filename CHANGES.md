@@ -5,7 +5,9 @@ All notable changes to `may` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.54] - 2026-12-25
+
+This release adds Windows Unix domain sockets and regular-file `CoIo` support, drops `cfg-if` and `num_cpus` in favor of `std` APIs (setting MSRV to Rust 1.95), enables `#![deny(missing_docs)]`, and fixes several I/O, timer, and synchronization races.
 
 ### Added
 
@@ -15,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - use `std::thread::available_parallelism` for the default worker count (falling back to 1 on error) and drop the `num_cpus` dependency
+- replace `cfg-if` with `std::cfg_select` and set `rust-version = "1.95"`
 - simplify the sync `Mutex`/`RwLock` waiter handling by sharing the FIFO wait queue and waiter-side cancel hand-off, and drop the redundant `OnceLock` around the mutex waiter queue (internal cleanup, no API change)
 - simplify the `spsc` channel's waiter handling by reusing the shared `sync::Blocker` parker and a unified `recv` wait loop instead of the private tagged-pointer blocker and wait-source event types (internal cleanup, no API change)
 - share the waiter submit helpers across the unix, Linux `io_uring` and Windows I/O adapters and simplify the UDS/pipe adapters on top of them (internal cleanup, no API change)
@@ -30,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- normalize and check `TcpStreamConnect` errors across backends: check `SO_ERROR` first on unix and `io_uring`, and map Windows `ConnectEx` Win32 error codes to Winsock equivalents for consistent `io::ErrorKind` values
+- fence the `Park::subscribe` / `unpark` register-then-check handshake with `SeqCst` fences to prevent missed wakeups under store buffering
+- drain released waiters when a timed wait or cancellation ends on `Semaphore`, `SyncFlag`, and `Condvar`, preventing unbounded waiter-queue growth in polling loops
 - fix a Windows io busy loop when an IOCP completion resumes the coroutine before `subscribe` returns: waiters are no longer moved out of their stack slot in `done` and drop their `DelayDrop` guard first, so the concurrent guard drop is observed instead of spinning in `yield_now`; add a deterministic regression test for the concurrent-resume race
 - apply the same waiter-race fix to the Linux `io_uring` adapters (keep waiters in place across `done` and drop `DelayDrop` first), covering cross-shard submissions from the plain-thread/proxy and timer-thread paths; add a matching concurrent-resume regression test
 - fix the Windows and Linux `io_uring` concurrent-resume regression tests to run `subscribe` on a dedicated thread, since `Builder::id` is only a placement hint and work stealing could move the coroutine onto the shard worker, where the blocking test hook kept the completion from being processed

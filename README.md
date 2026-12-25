@@ -88,8 +88,7 @@ completion-based io_uring backend:
 
 The io_uring backend requires Linux 5.11+ (`IORING_FEAT_EXT_ARG`); the wakeup
 poll uses the 5.13+ multishot form when available and falls back to one-shot
-re-arming on 5.11–5.12. It also requires Rust 1.84+ while the feature is enabled
-(`rcu_cell`). If ring creation is not permitted (old kernel, restricted
+re-arming on 5.11–5.12. If ring creation is not permitted (old kernel, restricted
 container), scheduler initialization fails with a clear error; use the epoll
 feature set above instead.
 
