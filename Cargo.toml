@@ -23,7 +23,7 @@ features = ["io_uring"]
 log = "0.4"
 smallvec = "1"
 generator = "0.8.17"
-may_queue = "0.3.1"
+may_queue = { version = "0.3.1", path = "may_queue" }
 parking_lot = "0.13"
 core_affinity = "0.8"
 crossbeam-utils = "0.8"

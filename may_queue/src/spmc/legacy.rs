@@ -217,6 +217,9 @@ impl<T> Queue<T> {
     /// on the tail position and on the slot being written.
     ///
     /// Safe access is provided through [`Local::push_back`](super::Local::push_back).
+    // This is called via the scheduler's local run queue on every yield; keep
+    // it inlined into the schedule callback instead of a tail call.
+    #[inline(always)]
     pub unsafe fn push(&self, v: T) {
         // SAFETY: the caller guarantees there is no concurrent producer, and
         // all previous producer mutations happened-before this call.
