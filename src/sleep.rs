@@ -3,9 +3,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use crate::coroutine_impl::{
-    co_cancel_data, current_cancel_data_from, CoroutineImpl, EventSource,
-};
+use crate::coroutine_impl::{co_cancel_data, current_cancel_data_from, CoroutineImpl, EventSource};
 use crate::local::get_co_local_data;
 use crate::scheduler::get_scheduler;
 use crate::yield_now::{get_co_para, yield_with_cancel};

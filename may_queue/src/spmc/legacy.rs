@@ -552,11 +552,11 @@ impl<T> Queue<T> {
                 head = self.head.ptr.load(Ordering::Acquire);
                 continue 'outer;
             }
-            let new_id;
-            if has_next {
+
+            let new_id = if has_next {
                 // The whole block is already pushed; claim the rest of it and
                 // switch the head to the next block without touching the tail.
-                new_id = 0;
+                0
             } else {
                 let push_index = self.tail.index.load(Ordering::Acquire);
                 let tail_block = self.tail.block.load(Ordering::Acquire);
@@ -566,12 +566,12 @@ impl<T> Queue<T> {
                 if std::ptr::eq(block, tail_block) && id >= push_id {
                     return SmallVec::new();
                 }
-                new_id = if !std::ptr::eq(block, tail_block) {
+                if !std::ptr::eq(block, tail_block) {
                     0
                 } else {
                     push_id
-                };
-            }
+                }
+            };
 
             let new_head = if new_id == 0 {
                 head.map_addr(|a| a | HEAD_SWITCH)
