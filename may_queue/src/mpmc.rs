@@ -421,6 +421,7 @@ impl<T> Queue<T> {
     }
 
     /// pop from the queue, if it's empty return None
+    #[inline]
     pub fn pop(&self) -> Option<T> {
         let backoff = Backoff::new();
         let mut head = self.head.index.load(Ordering::Acquire);
@@ -432,7 +433,7 @@ impl<T> Queue<T> {
                 head = self.head.index.load(Ordering::Acquire);
                 continue;
             }
-            let flags = head & HEAD_HAS_NEXT;
+            let mut flags = head & HEAD_HAS_NEXT;
             let head_index = head & HEAD_INDEX_MASK;
             let id = head_index & BLOCK_MASK;
             let block_ptr = self.head.block.load(Ordering::Acquire);
@@ -458,6 +459,13 @@ impl<T> Queue<T> {
                 }
                 if pack(block_ptr, id) == tail {
                     return None;
+                }
+                // The tail already moved into a later block, so every slot of
+                // the current head block is claimed; upgrade the head hint for
+                // the following pops in this block.
+                let (tail_block, _) = unpack(tail);
+                if !ptr::eq(block_ptr, tail_block) {
+                    flags = HEAD_HAS_NEXT;
                 }
             }
 
@@ -513,6 +521,7 @@ impl<T> Queue<T> {
     ///
     /// If a claimed slot has not been published yet, this may spin until the
     /// producer(s) that reserved the current block's slots publish them.
+    #[inline]
     pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         let backoff = Backoff::new();
         let mut head = self.head.index.load(Ordering::Acquire);
