@@ -51,9 +51,13 @@ type TimerThread = timeout_list::TimerThread<WaitCo>;
 /// loop busy forever. The worker would never re-enter `select`, so the io
 /// completions and io timers bound to its selector could never be serviced;
 /// with a single worker that is a deadlock. The value trades batching (fewer
-/// selector round-trips) against reactor latency; it is in the same range as
-/// tokio's default `event_interval`.
-const LOCAL_TASK_BUDGET: usize = 64;
+/// selector round-trips) against reactor latency. On Windows every round
+/// pays a zero-timeout `GetQueuedCompletionStatusEx` syscall, which is much
+/// costlier than an `epoll_wait(0)`; a small budget dominated yield-heavy
+/// workloads there (64 made `yield_bench` ~4-5x slower than the same loop
+/// with no selector round-trips). 1024 keeps the reactor latency bound while
+/// making that poll negligible.
+const LOCAL_TASK_BUDGET: usize = 1024;
 
 // The scheduler is created once and never dropped, so it is leaked and
 // published through an atomic pointer. This cannot be a plain static: other

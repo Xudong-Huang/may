@@ -1257,6 +1257,29 @@ Investigation of the slow `bulk_1p1c_bench`/`bulk_4p4c_test` (~42/48 ms vs
   `yield_bench` 20.3 ms, `smoke_bench` 2.45 ms, `smoke_bench_1` 6.02 ms,
   `spawn_bench` 0.92 ms (matching `1410cf3`: 19.6 / 2.40 / 6.05 / 0.92 ms).
 
+### Windows `may` bench gap (2026-12-26)
+
+- On Windows the same HEAD measured `yield_bench` ~216 ms and `smoke_bench`
+  ~23.4 ms (vs ~20 / ~2.5 ms on Linux): still ~10x. `smoke_bench_1` and
+  `spawn_bench*` were already close (no continuous yield loop).
+- Cause: `LOCAL_TASK_BUDGET = 64` (`daa36eb`) makes a continuously yielding
+  worker return to the event loop and call `select` with a zero timeout every
+  64 coroutine resumes. On Windows that is a `GetQueuedCompletionStatusEx(0)`
+  IOCP syscall (~1.2 us single-threaded, much more under 16 pinned workers),
+  paid ~156k times by `yield_bench`'s 10M yields. A probe that skipped that
+  syscall for zero-timeout polls dropped `yield_bench` from ~216 to ~48 ms;
+  raising the budget to 256/1024/4096 gave ~52/48/46 ms (no budget ~43 ms).
+  The extra ~2x over Linux remaining after removing the syscalls is the
+  Windows context switch (TEB stack bookkeeping save/restore) and win64
+  callee-saved spills around the `sysv64` `clobber_abi` switch.
+- Fix: raise `LOCAL_TASK_BUDGET` to 1024 (cross-platform; also slightly
+  reduced Linux yields, verifying the round-trip cost mattered there too).
+  Windows medians: `yield_bench` 216 -> 47.4 ms, `smoke_bench` 23.4 ->
+  5.05 ms, `smoke_bench_1` 6.30 -> 5.76 ms, `smoke_bench_2` 4.75 -> 3.64 ms,
+  `smoke_bench_3` 3.75 -> 2.72 ms, `spawn_bench_1` 0.87 -> 0.69 ms.
+  Verified `cargo test --lib` (306 pass), `--test schedule`,
+  `--test io_timeout_windows`, and `--test co_io_windows`.
+
 ## Verification commands
 
 ```powershell
