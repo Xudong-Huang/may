@@ -1,13 +1,15 @@
 # may_queue queue redesign handoff
 
 Date: 2026-12-26
-Branch: `master` (HEAD `34014b3`, includes the `spmc` `has_next` commit)
-Latest queue library commit: `34014b3`
+Branch: `master` (HEAD `7856d63`, merged and pushed with the spmc/mpmc
+`has_next` and adaptive bulk delay work)
+Latest queue library commit: `7856d63`
 Latest queue test commit: `34014b3`
-Latest queue docs/changelog commit: `34014b3`
-Working tree (uncommitted): switch the `spmc` legacy `HEAD_HAS_NEXT` flag from
-bit 7 with 256-byte alignment to top-bit (bit 63) tagging with 128-byte
-alignment, matching the original block alignment; `mpsc` is unchanged.
+Latest queue docs/changelog commit: updating `docs/queue_handoff.md` and
+`may_queue/CHANGES.md` in the working tree
+Working tree (uncommitted): handoff/changelog notes for the commits below,
+plus tuning `SMALL_BATCH_SPINS` from 32 to 64 in `mpmc.rs` and
+`spmc/mod.rs`; all other source matches `7856d63`.
 
 ## 2026-12-25 master state
 
@@ -49,11 +51,19 @@ alignment, matching the original block alignment; `mpsc` is unchanged.
   tuned 4-producer/4-consumer 60 s defaults (`331261f`), and spin-then-sleep
   `wait_backoff` (`336009d`: 64 spins then 50 µs sleep) so waiting threads stop
   hammering `len()`.
-- Verified on this checkout: `cargo test -p may_queue` (80 unit + 4
-  integration + 8 doc tests) and `cargo test -p may_queue --features ring`
-  (83 unit + 4 + 8) pass; `cargo +nightly miri test -p may_queue --lib
-  --features ring index_wrap` passes (`mpsc::ring::tests::index_wrap`,
-  `spmc::ring::tests::index_wrap`, and the two spsc wrap tests).
+- Verified on this checkout: `cargo test -p may_queue` (81 unit + 4
+  integration + 8 doc tests) and `cargo test -p may_queue --all-features`
+  (84 unit + 4 + 8) pass; Miri spmc/mpmc targeted tests (`queue_boundaries`,
+  `bulk_pop_boundaries`, `has_next_full_blocks`, `spmc::ring::tests::index_wrap`,
+  `mpmc::tests::reuse_after_empty`, `mpmc::tests::multi_consumer_bulk_pop`)
+  pass.
+- Later 2026-12-26 commits on `master` (all pushed): `47df108` switches the
+  `spmc` legacy `HEAD_HAS_NEXT` tag to top-bit (bit 63) tagging with 128-byte
+  blocks; `be3683f` inlines `mpmc` `pop`/`bulk_pop` and upgrades
+  `HEAD_HAS_NEXT` mid-block; `af741a8` adds the small-batch adaptive delay to
+  `mpmc::bulk_pop`; `7856d63` adds the same delay to both `spmc` `bulk_pop`
+  backends. See "2026-12-26 mpmc/spmc bulk adaptive delay and hint tweaks"
+  below.
 
 ## 2026-12-22 mpmc update
 
@@ -856,7 +866,9 @@ legacy against origin/crossbeam before citing these ring rows. `mpsc`
    entry was edited to include the `may_queue` 0.3.1/mpmc bullet; decide
    whether to release `may` 0.4.0 (strict semver if the re-exported breaking
    API counts) or `0.3.55`, and consider adding an `[Unreleased]` section for
-   post-tag commits. `may_queue/CHANGES.md` `[Unreleased]` is empty.
+   post-tag commits. `may_queue/CHANGES.md` `[Unreleased]` now records the
+   spmc/mpmc `has_next`, inline/mid-block upgrade, and adaptive bulk delay
+   changes.
 2. **mpsc perf**: master now defaults to `legacy` (original packed-pointer tail
    + `block_start` + `ensure_next_next` + `READY_SPINS`), so the earlier ring
    backend gap vs origin no longer applies directly. Run fresh alternating
@@ -870,10 +882,11 @@ legacy against origin/crossbeam before citing these ring rows. `mpsc`
    ms). `spmc::legacy::Queue::push` is `#[inline(always)]` (`7d67f9b`) for the
    scheduler local-queue yield path. The `ring` backend stays behind the `ring`
    feature and retains the old `1p2c` weakness on partial blocks; the
-   2026-12-25 `has_next` optimization is implemented in both backends (working
-   tree, see the section below) and gives a large `pop` win when the producer
-   is ahead. Fresh multi-round benchmarks of legacy on master (Linux + Windows)
-   are still worth recording.
+   2026-12-25/26 `has_next` and small-batch `bulk_pop` delay optimizations are
+   implemented in both backends (committed in `34014b3`/`47df108`/`7856d63`,
+   see the sections below) and give a large `pop`/streaming-bulk win when the
+   producer is ahead. Fresh multi-round benchmarks of legacy on master
+   (Linux + Windows) are still worth recording.
 4. **32-bit soundness**: the `ring` backends mask indices into the
    `0..SWITCH` ring, so indices repeat every ~2^31 pushes (`mpsc` ring) or
    ~2^30 pushes (`spmc` ring and `mpmc`) on 32-bit; a thread stalled across a
@@ -914,8 +927,12 @@ legacy against origin/crossbeam before citing these ring rows. `mpsc`
    contention shows up, consider replacing the shared block-level `used`
    fetch_sub with per-slot read state (prototyped; per-slot/contiguous layouts
    fixed the pop-only imbalance but regressed 4p4c/bulk benchmarks, so
-   reverted); consider a `has_next`-aware `is_empty` fast path; re-benchmark
-   after the 2026-12-23 tweaks.
+   reverted); consider a `has_next`-aware `is_empty` fast path. `be3683f`
+   added `#[inline]` + mid-block `HEAD_HAS_NEXT` upgrade to `mpmc` `pop`, and
+   `af741a8` added the small-batch adaptive delay to `mpmc::bulk_pop` (see
+   below; the sparse single-item latency tradeoff of the delay is tunable via
+   `SMALL_BATCH_SPINS`/`SMALL_BATCH_LIMIT`). Re-benchmark after the 2026-12-23
+   tweaks and the 2026-12-26 changes.
 
 ## 2026-12-25 mpsc `has_next` experiment (no code change)
 
@@ -976,7 +993,9 @@ loaded `tail.index` again; `bulk_pop` loaded the tail snapshots on every call;
 `used.fetch_sub` per pop adds block-level contention.
 
 Implemented the `has_next` hint in both `spmc` backends (committed in
-`34014b3`):
+`34014b3`, with the legacy top-bit tagging refined in `47df108`; the
+small-batch `bulk_pop` delay from `7856d63` is described in the next
+section):
 
 - **`spmc/legacy.rs` (default)**: `HEAD_HAS_NEXT = 1 << (BITS - 1)` is the top
   bit (bit 63) of the packed head word on 64-bit targets, using the standard
@@ -1037,6 +1056,105 @@ slot/switch bits) and blocks remain 128-byte aligned. 32-bit
 targets compile with the hint disabled in legacy and enabled (bit below
 `HEAD_SWITCH`) in ring; no 32-bit target toolchain is installed on this
 machine to run that check locally.
+
+## 2026-12-26 mpmc/spmc bulk adaptive delay and hint tweaks
+
+Commits on `master` (pushed): `47df108`, `be3683f`, `af741a8`, `7856d63`.
+
+### `mpmc` hint/inline follow-ups (`be3683f`)
+
+- Marked `mpmc::Queue::pop`/`bulk_pop` `#[inline]`.
+- `pop` now upgrades `HEAD_HAS_NEXT` mid-block: when the hint is clear and its
+  existing tail load sees the tail in a later block than `head.block`, the
+  `new_head` CAS target carries `HEAD_HAS_NEXT`, so subsequent pops in the
+  same block skip tail loads. Probe medians (pinned, alternating): small
+  gains ~0–7% (`stream_pop` 4p1c ~-7%, prefill pop/bulk ~-1–-3%); official
+  `single_thread_test` 9.43 -> 7.40 ns (mostly the `#[inline]` effect),
+  `multi_1p2c` 23.84 -> 22.97 ms, `4p4c` tied; high variance on
+  `2p1c`/`bulk_1p1c`.
+- Tried encoding `HEAD_HAS_NEXT` in the top bit of the `Head::block` pointer
+  (64-bit only, `HEAD_SWITCH`-only index mask) instead of the head index word:
+  rejected. It was neutral on prefill/bulk but ~+23% slower on spin
+  `stream_pop` 1p1c (extra untag mask on every pop), lost the mid-block
+  upgrade (plain `head.block` store races with handoff), and lost 32-bit
+  `has_next`. Reverted before release.
+
+### `mpmc` bulk streaming bottleneck and adaptive delay (`af741a8`)
+
+Investigation of the slow `bulk_1p1c_bench`/`bulk_4p4c_test` (~42/48 ms vs
+~8 ms for pop streaming):
+
+- A tight bulk consumer keeps the queue at ~4–10 items (probe max queue
+  depth) and calls `bulk_pop` ~300k–600k times per 1M items (~2–3 items per
+  batch). Producer `pushed_all` was ~28–32 ms vs ~7–10 ms alone: consumers
+  reading the first item(s) from a 64-byte slot cache line while the producer
+  is still writing the other 3 slots on that line bounce the line between
+  cores once per item instead of once per line.
+- Ruled out: copy order (forward vs reverse ~same), slot cache-line padding
+  (still ~28 ms, hurts pop), and pure tail-line reads (300k `len()` polls
+  alongside pushes stayed ~9.5 ms). Adding a small consumer pause after each
+  batch let the producer get ahead: delay sweep external 0/1/4/16/64/256
+  spins -> 26.5/18.8/8.9/7.3/20.3/69.8 ms, with calls dropping from 308k to
+  16k (full blocks) and max queue depth rising.
+- Added `SMALL_BATCH_LIMIT = BLOCK_SIZE` and `SMALL_BATCH_SPINS = 32` in
+  `mpmc.rs` (`7856d63` later tuned spins to 64; see tuning notes in the
+  `spmc` subsection). After the head CAS/handoff and before `copy_to_bulk`, if
+  `len < BLOCK_SIZE`, run `SMALL_BATCH_SPINS` `spin_loop()` iterations (claimed slots stay
+  held, `used > 0`, so the block is alive during the pause). Empty returns
+  and full-block batches are not delayed. Delay-before-copy measured slightly
+  better than after copy: `bulk_1p1c_bench` ~41.8 -> 6.82 ms,
+  `bulk_4p4c_test` ~48.2 -> 12.17 ms; prefill bulk unchanged. Sparse
+  single-item `bulk_pop` pays the 32-spin pause (probe ~0.1–0.6 us depending
+  on run); the constants are local and tunable.
+- Tried the same delay on `mpmc::pop` (only when `HEAD_HAS_NEXT` is clear):
+  rejected. `pop` returns one item per call, so every sparse/single-thread
+  pop pays it: `single_thread_test` 6.96 -> 507 ns (~73x); streaming pop
+  already builds a backlog so it has no lockstep bounce to amortize.
+- Note `bulk_pop` still spins in `BlockNode::get` if a claimed slot has not
+  been published; the delay before copy lets producers publish in-flight
+  slots first, reducing that spin overlap too.
+
+### `spmc` bulk adaptive delay (`7856d63`)
+
+- Moved the delay pattern into `spmc/mod.rs` as shared
+  `SMALL_BATCH_LIMIT = BLOCK_SIZE` / `SMALL_BATCH_SPINS = 32` (tuned to 64 in
+  the working tree), and applied it
+  before `copy_to_bulk` in both `spmc/legacy.rs` (`end - pop_index <
+  SMALL_BATCH_LIMIT`) and `spmc/ring.rs` (`len < SMALL_BATCH_LIMIT`).
+- Tuning sweep (limit in {2,4,8,16,32,64}; spins in {16,24,32,48,64}, 1M
+  pinned probes): `SMALL_BATCH_LIMIT` must stay `BLOCK_SIZE` (64); lower
+  limits stop the feedback at partial batches and regress mpmc streaming
+  (`stream_bulk` 4p4c ~26 ms at limit<=32 vs ~12 ms at 64; spmc legacy c4
+  ~12-14 ms vs ~5.8 ms). There is no benefit to delaying full-block batches
+  (`len == BLOCK_SIZE`), so 64 is the maximum useful threshold.
+  `SMALL_BATCH_SPINS = 64` was chosen for throughput: mpmc probe `stream_bulk`
+  1p1c/4p4c ~6.58/10.24 ms (vs ~7.25/11.97 ms at 32), official
+  `bulk_1p1c_bench` 6.62 ms / `bulk_4p4c_test` 10.09 ms (vs 7.00/13.61 ms at
+  32); spmc legacy c2/c4 ~3.78/4.69 ms (vs 4.15/5.52 ms at 32), ring c2/c4
+  ~4.15/4.98 ms (vs 4.35/5.14 ms). Cost: sparse single-item `bulk_pop`
+  latency rises to ~1.1 us per call at 64 spins (vs ~0.55 us at 32, ~0.28 us
+  at 16; pause cost varies with SMT/background load). Constants remain local
+  and tunable.
+- Pinned probe medians (6 alternating pairs, 1M items):
+
+| Shape | Legacy old | Legacy new | Ring old | Ring new |
+|---|---:|---:|---:|---:|
+| `stream_bulk` c=1 spin0 | 8.89 ms | 3.57 ms (-60%) | 6.57 ms | 3.81 ms (-42%) |
+| `stream_bulk` c=1 spin16 | 4.96 ms | 3.47 ms (-30%) | 3.73 ms | 3.64 ms (-2%) |
+| `stream_bulk` c=2 | 15.03 ms | 4.05 ms (-73%) | 5.84 ms | 4.29 ms (-27%) |
+| `stream_bulk` c=4 | 19.74 ms | 6.24 ms (-68%) | 9.72 ms | 5.86 ms (-40%) |
+| `prefill_bulk` c=1 | 4.23 ms | 3.94 ms (-7%) | 2.90 ms | 2.81 ms (-3%) |
+| `sparse` (1 item/iter) | 2.55 ns | 115 ns | 4.72 ns | 114 ns |
+
+  `spmc::test::bulk_1p2c_test` (prefilled, high variance) stayed ~9.25 ms
+  ±6.5 ms.
+- Tried the same mid-block `HEAD_HAS_NEXT` upgrade on `spmc` `pop`/
+  `local_pop` (legacy used `push_index >= head.start + BLOCK_SIZE`; ring used
+  `wrap_distance(index, tail_index) >= BLOCK_SIZE - id`): rejected. Legacy
+  probe was within noise (-3% to +2%); ring showed a ~+7% regression on
+  `stream_pop` c=2 spin from the extra per-call check. `bulk_pop` did not
+  need it (it already crosses/recomputes at block boundaries when a block is
+  full).
 
 ## Verification commands
 

@@ -47,7 +47,7 @@ const BLOCK_SHIFT: usize = 6;
 /// copies them, giving the producer time to fill the current cache line/block.
 const SMALL_BATCH_LIMIT: usize = BLOCK_SIZE;
 /// Number of `spin_loop` iterations to delay small `bulk_pop` batches.
-const SMALL_BATCH_SPINS: usize = 32;
+const SMALL_BATCH_SPINS: usize = 64;
 
 /// The producing half of a split [`Queue`]. It is `Send` for `T: Send`, but
 /// not cloneable and not `Sync`: `push` takes `&self` and uses interior

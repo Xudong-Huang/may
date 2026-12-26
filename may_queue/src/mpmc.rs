@@ -56,7 +56,7 @@ const BLOCK_SHIFT: usize = 6;
 /// returns, giving producers time to fill the current cache line/block.
 const SMALL_BATCH_LIMIT: usize = BLOCK_SIZE;
 /// Number of `spin_loop` iterations to delay small `bulk_pop` batches.
-const SMALL_BATCH_SPINS: usize = 32;
+const SMALL_BATCH_SPINS: usize = 64;
 
 use crossbeam_utils::{Backoff, CachePadded};
 use smallvec::SmallVec;
