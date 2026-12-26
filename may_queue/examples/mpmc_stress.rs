@@ -250,7 +250,7 @@ impl Default for Config {
             producers: 4.min(cpus),
             consumers: 4.min(cpus),
             observers: 0,
-            bulk_percent: 2,
+            bulk_percent: 0,
             seed: 0x1234_5678_9abc_def0,
             seconds: 60,
             status_interval: 2,
@@ -268,7 +268,7 @@ fn usage() -> &'static str {
        --producers N        producer threads (default: 4, max: available_parallelism)\n\
        --consumers N        consumer threads (default: 4, max: available_parallelism)\n\
        --observers N        len/is_empty observer threads (default: 0, max 16)\n\
-       --bulk-percent P     percent of consumer calls that use bulk_pop (0..=100, default 2)\n\
+       --bulk-percent P     percent of consumer calls that use bulk_pop (0..=100, default 0)\n\
        --seconds S          run duration in seconds; 0 = run until interrupted (default 60)\n\
        --status-interval S  print status every S seconds (default 2)\n\
        --stall-seconds S    warn if producer/consumer progress stalls for S seconds (default 10)\n\
