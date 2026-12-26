@@ -136,7 +136,8 @@ documentation for the exact contracts.
 
 By default `mpsc` and `spmc` use the packed-pointer `legacy` backends on all
 targets (the fastest measured implementation). They pack a block pointer, slot
-id, and switch bit into one atomic word; the accepted provenance/pointer-ABA
+id, and switch bit into one atomic word (the `spmc` head also carries a
+`has_next` hint on 64-bit targets); the accepted provenance/pointer-ABA
 caveats are documented in the crate and module docs. The `ring` feature selects
 the ring-index backends for `mpsc`/`spmc`, which only use `usize` atomics and
 avoid pointer packing. `mpmc` always uses a hybrid backend: a ring-index plus

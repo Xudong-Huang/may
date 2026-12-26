@@ -1,9 +1,59 @@
 # may_queue queue redesign handoff
 
-Date: 2026-12-20
-Branch: `queue-redesign`
-Latest queue code commit: `5309904`
-Latest docs/changelog commit: `6cebffe`
+Date: 2026-12-25
+Branch: `master` (HEAD `336009d`, `may_queue_0.3.1-6-g336009d`)
+Latest queue library commit: `7d67f9b`
+Latest queue test commit: `336009d`
+Latest queue docs/changelog commit: `b6853b0`
+Working tree (uncommitted): `spmc` `has_next` optimization in `legacy` and
+`ring` backends plus the handoff/CHANGES/README notes below; `mpsc` is
+unchanged from HEAD.
+
+## 2026-12-25 master state
+
+- `may_queue` is `0.3.1` (tag `may_queue_0.3.1` at `b6853b0`); the `may`
+  crate is still `0.3.54` (tag `0.3.54` at `72d3b6a`). Master carries
+  unreleased post-`0.3.54` queue/scheduler work; root `CHANGES.md` currently
+  has no `[Unreleased]` section and its `0.3.54` entry was edited to include
+  the `may_queue` 0.3.1/mpmc bullet.
+- Queue crate layout: `may_queue/src/` contains `spsc.rs`,
+  `mpsc/{mod,legacy,ring}.rs`, `spmc/{mod,legacy,ring}.rs`, `mpmc.rs`,
+  `mpsc_list_v1.rs`, `atomic.rs`, `atomic_option.rs`, and `lib.rs`. Default
+  features are `inner_cache`; default `mpsc`/`spmc` backends are `legacy` on
+  all targets, and the `ring` feature selects the ring-index backends for
+  `mpsc`/`spmc` only. `mpmc` always uses the hybrid backend.
+- `may` now uses `may_queue::mpmc::Queue` (`420de42`): `CoroutinePool`,
+  `WaitQueue`, `Condvar`, `Semaphore`, `SyncFlag`, and `sync::mpmc` replace
+  `crossbeam::queue::SegQueue`; the umbrella `crossbeam` dependency is dropped
+  in favor of `crossbeam-utils` plus optional `crossbeam-deque` (behind
+  `crossbeam_queue_steal`). `Barrier::new`, `Semaphore::new`, and
+  `SyncFlag::new` are now `const fn`. Root `Cargo.toml` pins
+  `may_queue = { version = "0.3.1", path = "may_queue" }` (`7d67f9b` added
+  the workspace `path`).
+- Scheduler/yield follow-ups (`bde88a3`, `d0c001a`, `1410cf3`): after the
+  mpmc refactor perturbed LTO inlining, `run_coroutine` is force-inlined in
+  the worker loop; per-yield hot paths avoid a second coroutine-local lookup,
+  skip the cancel-slot clear when no io cancel was registered, and avoid
+  cloning the `Coroutine` handle in park/park_timeout.
+- `spmc::legacy::Queue::push` is `#[inline(always)]` (`7d67f9b`) so the
+  scheduler's local run queue push inlines into the schedule callback instead
+  of a tail call on every yield.
+- `mpsc` `READY_SPINS = 4` (`527ae5e`): legacy and ring `pop`/`bulk_pop` spin
+  briefly on the head slot's `ready` flag before consulting the tail index,
+  avoiding a producer-hot tail cache-line transfer per push in the 1p1c case.
+- `mpmc` follow-ups (`c454691`, `5d79887`): `spare` links use `Release`
+  stores, `head_index`/`len` loads use `Relaxed`, and `copy_to_bulk` fills the
+  `SmallVec` in reverse order to preserve FIFO while reading the most recently
+  claimed slots first. The `mpmc_stress` example (`6a90b99`) gained
+  `--backend crossbeam` (`4099330`), `--max-len` backpressure (`73a92ae`),
+  tuned 4-producer/4-consumer 60 s defaults (`331261f`), and spin-then-sleep
+  `wait_backoff` (`336009d`: 64 spins then 50 µs sleep) so waiting threads stop
+  hammering `len()`.
+- Verified on this checkout: `cargo test -p may_queue` (80 unit + 4
+  integration + 8 doc tests) and `cargo test -p may_queue --features ring`
+  (83 unit + 4 + 8) pass; `cargo +nightly miri test -p may_queue --lib
+  --features ring index_wrap` passes (`mpsc::ring::tests::index_wrap`,
+  `spmc::ring::tests::index_wrap`, and the two spsc wrap tests).
 
 ## 2026-12-22 mpmc update
 
@@ -17,7 +67,8 @@ was removed once the head became ring-index based). The tail packs `(block | id)
   `Head` CASes a ring `index` (`0..HEAD_HAS_NEXT`, with `HEAD_SWITCH` and
   `HEAD_HAS_NEXT` flags in the top two bits) plus a `block` hint; the
   ring-index head fixes a crash found in the long-running `mpmc_stress`
-  example after `93bc370`: a stale packed `(block, id)` head word could
+  example after `a839046` (the `93bc370` UAF fix on the old branch): a stale
+  packed `(block, id)` head word could
   match a recycled block address and let a `pop`/`bulk_pop` snapshot computed
   against an old tail claim slots past the current tail, so the head
   overtook the tail and crossed into a block whose `next` pointer was not
@@ -59,6 +110,13 @@ was removed once the head became ring-index based). The tail packs `(block | id)
   `HEAD_HAS_NEXT` bit in the ring-index head word, so it is CASed together
   with the head position. This was the largest single speedup on the
   multi-threaded benchmarks (see "mpmc performance").
+- Later 2026-12-23 changes on master (`c454691`, `5d79887`): `spare` links use
+  `Release` stores (`install_next_next` and `spare.store`), `head_index`/`len`
+  loads use `Relaxed`, and `copy_to_bulk` fills the `SmallVec` in reverse
+  order so FIFO order is preserved while the most recently claimed slots are
+  read first. The `mpmc_stress` example (`6a90b99`) covers long-running
+  concurrent stress with `--backend may|crossbeam`, `--max-len` backpressure,
+  and spin-then-sleep `wait_backoff` (64 spins then 50 µs sleep, `336009d`).
 
 Public API: a shared `mpmc::Queue` (`push`, `pop`, `bulk_pop`, `len`,
 `is_empty`, all safe for concurrent use, `Send + Sync` for `T: Send`, and
@@ -67,6 +125,9 @@ Public API: a shared `mpmc::Queue` (`push`, `pop`, `bulk_pop`, `len`,
 producers and consumers share the head and tail directly.
 
 ### mpmc performance
+
+Measured 2026-12-22, before the 2026-12-23 `c454691`/`5d79887` changes; no
+updated multi-round numbers are recorded on master.
 
 Linux host (same host/config as spmc above; 3 alternating rounds of the multi
 benchmarks; crossbeam `SegQueue` rows are the same-binary controls; medians):
@@ -121,16 +182,20 @@ two backends selected by the `ring` feature (`legacy` is the default):
   next-next install, completed blocks are freed immediately at block
   boundaries (`old_block` removed), and `Drop` frees the extra prefetched
   block. A separate `Tail::block_start` atomic
-  publishes the current tail block's start index (stored after the tail
+  publishes the current tail block's start index (stored before the tail
   pointer store at a block handoff), so `push_index` — and therefore safe
   `len`/`is_empty`/`peek` from any thread — never dereferences a stale
   packed-tail block snapshot. `block_start` is published with a plain store
   before the tail pointer store while the switch bit still blocks other
   producers, so a producer delayed at a handoff cannot regress it; while the
   switch bit is set, `push_index` treats the slot offset as 0 (the next push
-  position is the next block's start). The accepted provenance/tail-ABA
-  caveats of the original algorithm remain (see the "Findings" and "Rejected
-  approaches" sections below).
+  position is the next block's start). `READY_SPINS = 4` (`527ae5e`, shared
+  by both backends) makes `pop`/`bulk_pop` spin briefly on the head slot's
+  ready flag before reading the tail index to decide empty/claimed, avoiding
+  a cross-core transfer of the producer-hot tail cache line on every push in
+  the 1p1c case. The accepted provenance/tail-ABA caveats of the original
+  algorithm remain (see the "Findings" and "Rejected approaches" sections
+  below).
 - `mpsc/ring.rs` (`cfg(feature = "ring")`): the ring-index + block-hint
   algorithm described below, unchanged. Its wrap-specific tests (`index_wrap`,
   `drop_drops_every_value_once_across_wrap`) live under `mpsc::ring::tests`
@@ -160,7 +225,8 @@ default):
   word with the bit just above the slot id (`BLOCK_SHIFT`) as the
   block-switch lock (blocks are aligned to twice `BLOCK_SIZE`), and adds a
   separate `Head::start`
-  atomic tracking the current head block's start index. `start` is stored
+  atomic tracking the current head block's start index (the block's own
+  `start` is a plain immutable `usize`, `20801e6`). `start` is stored
   (Release) before the packed head store at a block handoff, so `head_index`
   (used by safe `len`/`is_empty`) never dereferences a block loaded from the
   packed head: while the switch bit is set the slot offset is treated as 0
@@ -182,7 +248,9 @@ default):
   wait loop left, so speculative claims no longer hang when no producer
   follows; rollback progress depends on speculative claimants ahead resuming
   (or the producer advancing `tail.index`). `Queue::push` remains `unsafe`
-  (single producer); `pop`/`bulk_pop` remain safe multi-consumer methods.
+  (single producer) and is `#[inline(always)]` (`7d67f9b`) so the scheduler's
+  local run queue push inlines into the schedule callback; `pop`/`bulk_pop`
+  remain safe multi-consumer methods.
 - `spmc/ring.rs` (`cfg(feature = "ring")`): the ring-index + block-hint
   algorithm described below, unchanged. Its wrap-specific test (`index_wrap`)
   lives under `spmc::ring::tests` and compiles with the `ring` feature.
@@ -231,7 +299,9 @@ Decisions already made by the user:
   `head` CAS still names the current `(block, id)` and post-CAS state is
   re-read, but stale `tail_block`/`push_index` snapshots can claim
   not-yet-pushed slots and hit the 10 ms sleep loop (or hang if no producer
-  follows); Rust provenance/Miri also flags the recycled pointer. Perf: origin
+  follows; the current legacy backend rolls these claims back with
+  `rollback_head` instead); Rust provenance/Miri also flags the recycled
+  pointer. Perf: origin
   beats current only on concurrent public `pop` (`1p2c`: Linux 19.46 vs
   24.50 ms, Windows 22.1 vs 30.9 ms); current is faster on single and `1p1c`,
   and on Windows `bulk_pop` (18.4 -> 9.4 ms; Linux bulk tied). `may` itself
@@ -240,21 +310,28 @@ Decisions already made by the user:
   the low switch bit). Measured faster than shift 5 on single/1p1c/1p2c/bulk;
   shift 7 was mixed (slightly faster single/1p1c, slower/noisier 1p2c/bulk)
   and doubles the inline `bulk_pop` `SmallVec` stack footprint.
-- `may_queue` has breaking changes here; next release should be `0.3.0`
-  (currently still `0.2.0` in `may_queue/Cargo.toml`, and root `Cargo.toml`
-  pins `may_queue = { version = "0.2", path = "may_queue" }`).
-  `may` re-exports `may_queue as may::queue`, so consider whether `may` itself
-  needs a minor bump (`0.4.0` for strict semver; currently `0.3.53`).
-- spmc/mpsc indices stay `usize` and wrap inside the `0..SWITCH` ring via
-  `INDEX_MASK` instead of colliding with the top switch bit. The wrap lands on
-  a block boundary and reuses the normal switch handoff, removing the previous
-  permanent stall after ~2^31 pushes on 32-bit. The remaining theoretical ABA
-  window (a thread stalled across a full cycle; ~2^31 pushes on 32-bit, ~2^63
-  on 64-bit) is accepted and documented, like crossbeam's `usize` fallback.
-- Cache layout remains asymmetric: mpsc `Tail.index`/`Tail.block` each have
-  their own cache line, while spmc `Head.index`/`Head.block` share one
-  `CachePadded` region. Benchmarks below show both symmetry alternatives
-  regress performance.
+- `may_queue` is now `0.3.1` (tag `may_queue_0.3.1` at `b6853b0`) and root
+  `Cargo.toml` pins `may_queue = { version = "0.3.1", path = "may_queue" }`.
+  `may` re-exports `may_queue as may::queue`, so decide the `may` release
+  version when the post-`0.3.54` queue work is released (`0.4.0` for strict
+  semver if re-exported breaking API counts; `0.3.55` otherwise). `may` is
+  still `0.3.54` (`72d3b6a` tag) while master carries the unreleased queue
+  work.
+- The `ring` backends keep spmc/mpsc indices as `usize` in the `0..SWITCH`
+  ring via `INDEX_MASK` instead of colliding with the top switch bit. The
+  wrap lands on a block boundary and reuses the normal switch handoff,
+  removing the previous permanent stall after ~2^31 pushes on 32-bit. The
+  remaining theoretical ABA window (a thread stalled across a full cycle;
+  ~2^31 pushes on 32-bit, ~2^63 on 64-bit) is accepted and documented, like
+  crossbeam's `usize` fallback. The default `legacy` backends instead pack
+  `(block | id)` with `SWITCH = 1 << BLOCK_SHIFT` above the slot id and align
+  blocks to 128 bytes, so they build on 32-bit too; their accepted
+  provenance/pointer-ABA caveat is documented in the module docs.
+- For the `ring` backends, cache layout remains asymmetric: mpsc
+  `Tail.index`/`Tail.block` each have their own cache line, while spmc
+  `Head.index`/`Head.block` share one `CachePadded` region. Benchmarks below
+  show both symmetry alternatives regress performance. The legacy backends
+  have their own layouts (see the "Current ... design" sections).
 
 ## Commit history for this work
 
@@ -308,6 +385,76 @@ that were later refined:
   (later pointer packing was removed entirely).
 - `62d8a83`: chunked block-pointer table (later replaced by head block hint).
 Trust the current code over those intermediate commits.
+
+Commits on master after `6cebffe` (queue/docs changes through `336009d`):
+
+```
+336009d perf(test): back off with sleep in mpmc_stress poll loops
+7d67f9b perf(queue): inline spmc legacy push and use local may_queue
+b6853b0 docs(queue): release may_queue 0.3.1 and update handoff notes
+3216652 feat(queue): make Queue::new a const fn across spsc/mpsc/spmc/mpmc
+527ae5e perf(queue): avoid producer tail reads in mpsc pop/bulk_pop
+331261f test(queue): tune mpmc_stress default thread counts and durations
+a56e32a test(queue): use single pop for crossbeam bulk_pop backend
+73a92ae feat(queue): add --max-len backpressure to mpmc_stress
+5d79887 perf(queue): fill mpmc bulk batches in reverse order
+c454691 perf(queue): use Release stores for spare links and Relaxed head_index loads
+4099330 test(queue): add crossbeam backend option to mpmc_stress
+fd4ba78 refactor(queue): drop mpmc ring backend and flatten mpmc module
+6a90b99 test(queue): add mpmc stress example
+8bc8297 fix(queue): avoid mpmc legacy head pointer ABA
+a839046 fix(queue): fix mpmc block preallocation use-after-free
+5576331 feat(queue): add mpmc queue with legacy and ring backends
+6e52630 docs(queue): add may_queue README
+01c9119 may_queue: bump version to 0.3.1
+5eb5aed :pencil: cargo fmt
+e7b66e8 refactor(queue): hoist legacy spmc rollback check before handoff
+832989c feat(queue): default to legacy backends and gate ring behind feature
+a7629c7 perf(queue): preallocate legacy mpsc next-next block at slot zero
+20801e6 refactor(queue): store legacy spmc block start as plain usize
+0e826b9 fix(queue): roll back speculative spmc claims instead of waiting
+bc16eb5 perf(queue): replace legacy spmc sleep waits with backoff
+b8021a0 docs(queue): note legacy spmc wait is rare ABA case
+4c798cc docs(queue): explain benign head ABA in legacy spmc
+bfe4cff perf(queue): use original packed-pointer spmc on 64-bit
+a9c0c7f refactor(queue): remove spmc Local drop emptiness check
+0b353d6 docs(changelog): fold post-review fixes into may_queue 0.3.0
+77b574a fix(queue): address 0.3.0 review findings
+eeb3c03 docs(changelog): finalize may_queue 0.3.0 entry
+83d6d8e perf(queue): avoid tail block_start RMW in legacy mpsc
+03164ea fix(queue): keep legacy mpsc tail block_start monotonic
+f213d91 docs(queue): explain benign tail ABA in legacy mpsc CAS
+2eecab6 perf(queue): use original packed-pointer mpsc on 64-bit
+425a380 docs(queue): note spmc original algorithm, caveats, and perf tradeoffs
+ab32188 docs(queue): note performance priority and original mpsc baseline
+e2398fc docs(queue): finalize may_queue 0.3.0 changelog
+140068a fix(queue): clarify spmc contracts, dedupe pop, and expand tests
+a58b531 fix(queue): harden mpsc ordering, docs, and drop/len tests
+28d0b16 docs(queue): enforce missing_docs and document public items
+b598ab6 refactor(queue): rename spmc Steal::is_empty to has_tasks
+220234c refactor(queue): drop duplicate spmc Local::is_stealable
+0e5bb81 feat(queue): publish unsafe Queue::peek in spsc and mpsc
+16bc4ee feat(queue): add peek_with to spsc and mpsc receivers
+821efc6 refactor(queue): take &self in handle APIs
+ab1753a feat(queue): implement Debug and unwind safety for split handles
+98e7b48 may_queue: bump version to 0.3.0
+708e1e0 refactor(queue): replace mpsc wait_next_block with asserted next_block
+034f089 docs(queue): record Linux perf results and old_block removal
+3f976cf perf(queue): remove mpsc delayed old-block reclamation
+8225e1c docs(queue): update handoff for queue-redesign
+```
+
+Root `may` commits after `b6853b0` (other than the queue commits above):
+
+```
+420de42 refactor: drop umbrella crossbeam dep in favor of may_queue::mpmc::Queue
+bde88a3 perf(scheduler): force-inline run_coroutine in worker loop
+d0c001a perf(scheduler): cut per-yield hot-path overhead
+1410cf3 perf(scheduler): avoid cloning Coroutine handle in park_timeout_impl
+```
+
+Note: `93bc370` mentioned in older notes is not on master (it was on the old
+queue-redesign branch); its master equivalent is `a839046`.
 
 ## Findings and root causes
 
@@ -406,54 +553,101 @@ Trust the current code over those intermediate commits.
     slower** across spmc benchmarks.
   Keep the asymmetric layout and comments.
 
-## Current spmc design (`may_queue/src/spmc.rs`)
+## Current spmc design (`may_queue/src/spmc/`)
 
-- `Head<T>` = ring `index: AtomicUsize` + `block: AtomicPtr` hint, both inside
-  one `CachePadded<Head<T>>` (consumers touch both on every pop; splitting was
-  measured slower). `HEAD_SWITCH = 1 << (usize::BITS - 1)` (top bit reserved),
-  `INDEX_MASK = HEAD_SWITCH - 1`, and `wrap_distance(from, to) =
-  to.wrapping_sub(from) & INDEX_MASK`.
-- `Tail<T>` = ring `index: AtomicUsize` + producer-only `block`, wrapped in
-  `CachePadded<Tail<T>>` to isolate it from the head line (consumers load
-  `tail.index` every pop).
-- Indices are kept in `0..HEAD_SWITCH`; since `BLOCK_SIZE` divides
-  `HEAD_SWITCH`, wrap to 0 lands on a block boundary (`id == BLOCK_MASK`) and
-  reuses the existing handoff.
-- Push (`unsafe`, single producer; `Local::push_back` safe wrapper): stores
-  slot at `push_index & BLOCK_MASK`, masks `new_index`, allocates/stores the
-  next block (and publishes `tail.block`) when `new_index & BLOCK_MASK == 0`,
-  then commits `tail.index` with Release.
-- Consumer `pop`/`local_pop`:
-  - CAS `head_index` from `H` to `(H + 1) & INDEX_MASK` (or `end` for bulk);
-    only the scalar index is CASed, never a pointer, so block-address reuse
-    cannot ABA within a ring cycle.
-  - Empty is `head_index == tail_index` (ring equality, valid while live
-    occupancy is below the ring size, guaranteed by memory limits).
-  - Last slot (`id == BLOCK_MASK`): CAS target sets `HEAD_SWITCH`; winner
-    loads `block.next`, stores `head.block`, stores the masked `new_index`
-    with Release (clearing switch); other consumers `backoff.snooze()` while
-    switch is set. On wrap the stored `new_index` is 0.
-  - Last slot value is read after the CAS; `mark_slots_read` frees block when
-    `used` reaches zero.
-- `bulk_pop`: `available = wrap_distance(head_index, tail_index)`, `len =
-  min(available, BLOCK_SIZE - (head_index & BLOCK_MASK))`, `end = (head_index +
-  len) & INDEX_MASK`, `crossing = end & BLOCK_MASK == 0`; `copy_to_bulk`
-  takes `(start, len)` and `mark_slots_read(len)`.
-- `len` uses `wrap_distance(masked head, tail)`; `is_empty` compares masked
-  head and tail for equality. Both are approximate under concurrency.
-- `len` no longer dereferences any block. `Queue::push` is unsafe
-  (single-producer requirement).
-- `Steal::steal_into` uses `Arc::ptr_eq`.
-- Split API: `Queue::split`/`channel` return a non-cloneable, `!Sync` `Sender`
-  (`push(&self)` through interior mutability) and a cloneable multi-consumer
-  `Receiver` (`pop`/`bulk_pop`).
-- `Local`/`Steal` handle methods take `&self` (`Local` is `!Sync`;
-  `Steal::steal_into` takes `dst: &Local<T>`).
-- Stable tests in `spmc::tests`: boundaries, bulk boundaries, drop counts,
-  split multi-consumer/bulk, local/steal stress, and `index_wrap` (starts at
-  `HEAD_SWITCH - BLOCK_SIZE` and crosses wrap through pop/bulk/local_pop).
+`spmc/mod.rs` holds the public split handles (`Sender`/`Receiver`), `channel`,
+`Local`/`Steal`, `Queue::split`, shared constants, stable tests, and nightly
+benches. Backend selection is compile-time:
+
+- `spmc/legacy.rs` (default, `cfg(not(feature = "ring"))`): the original
+  0.2.0 packed-pointer head algorithm. `Head` = `CachePadded` with
+  `ptr: AtomicPtr<BlockNode<T>>` packing `(block | id)`, a switch bit
+  `HEAD_SWITCH = 1 << BLOCK_SHIFT` (bit 6, just above the 6-bit slot id), and
+  on 64-bit targets a `HEAD_HAS_NEXT` bit 7 (`BlockNode` is
+  `#[repr(align(256))]` on 64-bit, `#[repr(align(128))]` on 32-bit), plus
+  `start: AtomicUsize` tracking
+  the head block's global start. `Tail` = `CachePadded` with `index` and
+  producer-only `block`; `BlockNode` has `data: [Slot<T>; BLOCK_SIZE]`, `used:
+  AtomicUsize`, `next`, and a plain `start: usize` (immutable after creation,
+  `20801e6`). `BLOCK_SHIFT = 6`, `BLOCK_SIZE = 64`, `BLOCK_MASK = 63` are
+  private in `spmc/mod.rs`.
+- `spmc/ring.rs` (`cfg(feature = "ring")`): the ring-index + block-hint
+  algorithm. `Head` = `CachePadded` with ring `index` + `block` hint,
+  `HEAD_SWITCH = 1 << (usize::BITS - 1)`, `INDEX_MASK = HEAD_SWITCH - 1`, and
+  `wrap_distance(from, to) = to.wrapping_sub(from) & INDEX_MASK`. `Tail` =
+  `CachePadded` with ring `index` + producer-only `block`; `BlockNode` has
+  `data`, `used`, and `next` (no `start`). Its wrap test lives under
+  `spmc::ring::tests::index_wrap`.
+
+Legacy `Queue` behavior on master:
+
+- `Queue::new` is a `const fn` with null block pointers (`3216652`). The first
+  `push` allocates block 0, stores `head.ptr` Release, then stores
+  `tail.block` Relaxed. `BlockNode::new` uses `alloc_zeroed` so a large block
+  never materializes on the caller's stack; `Drop` drains item-wise and returns
+  early when no block was allocated.
+- `Queue::push` is `unsafe` (single producer) and `#[inline(always)]`
+  (`7d67f9b`): uses `unsync_load` on the producer-only tail fields, writes the
+  slot, issues a `Release` fence, allocates/stores the next block when
+  `new_index & BLOCK_MASK == 0`, and commits `tail.index` with `Release`.
+- `pop`/`local_pop`/`bulk_pop` CAS the packed `head.ptr`. On the last slot
+  (`id == BLOCK_MASK`) the CAS target sets `HEAD_SWITCH`; the winner installs
+  `block.next` into `head.ptr`, storing `head.start` (`Release`) before the
+  packed head store, then clears the switch. `mark_slots_read` frees the block
+  when `used` reaches zero. A stale `tail_block`/`push_index` snapshot can
+  claim not-yet-pushed slots; `rollback_head` restores the head with a weak
+  CAS (`AcqRel`/`Relaxed` failure) after an Acquire pre-check, using
+  `Backoff::snooze` while other speculative claimants ahead roll back. No
+  block-reuse ABA occurs during rollback because the unread claimed slot keeps
+  `used > 0`.
+- `bulk_pop` retries the outer loop with fresh snapshots after a rollback and
+  returns up to one block's worth via `copy_to_bulk`. `local_pop` no longer has
+  the skip-slot `tail.index += 1` path or its `assert_eq!`.
+- `len`/`is_empty` compute `head_index` from `head.start` + masked head slot
+  (switch bit treated as slot 0) and compare with the tail index; they never
+  dereference a block loaded from the packed head. `head.start` is stored
+  Release before the packed head store at a handoff, so readers only
+  underestimate.
+- The packed head carries the `HEAD_HAS_NEXT` hint (bit 7 on 64-bit targets;
+  disabled on 32-bit): when the head block is known to be fully pushed, consumers
+  skip tail snapshot loads and rollback until the next block handoff; see
+  "2026-12-25 spmc `has_next` optimization" below. `pop`/`local_pop`/`bulk_pop`
+  are marked `#[inline]` in this backend.
+- `Steal::steal_into` compares the shared `Queue` allocation with
+  `Arc::ptr_eq`; `Sender` is non-cloneable `!Sync` and pushes through `&self`;
+  `Receiver` is cloneable and supports concurrent `pop`/`bulk_pop`; `Local` is
+  `!Sync` and dropping it leaves queued entries in the queue.
+- Stable tests in `spmc::tests`: boundaries, bulk boundaries, `has_next_full_blocks`,
+  drop counts, split multi-consumer/bulk, local/steal stress, and `len_never_exceeds_pushes`.
+
+Ring `Queue` behavior (same public API): push (`unsafe`, single producer)
+stores the slot at `push_index & BLOCK_MASK`, masks `new_index`,
+allocates/stores the next block (and publishes `tail.block`) when
+`new_index & BLOCK_MASK == 0`, then commits `tail.index` Release. `pop`/
+`local_pop` CAS only the scalar `head_index` from `H` to `(H + 1) & INDEX_MASK`
+(or `end` for bulk), so block-address reuse cannot ABA within a ring cycle;
+empty is ring equality of `head_index` and `tail_index`. On the last slot the
+CAS target sets `HEAD_SWITCH`; the winner loads `block.next`, stores
+`head.block`, stores the masked `new_index` Release (clearing the switch),
+and other consumers `backoff.snooze()` while it is set; wrap lands on a block
+boundary and stores `new_index = 0`. `bulk_pop` uses `available =
+wrap_distance(head_index, tail_index)`, `len = min(available, BLOCK_SIZE -
+(head_index & BLOCK_MASK))`, `end = (head_index + len) & INDEX_MASK`,
+`crossing = end & BLOCK_MASK == 0`; `copy_to_bulk` takes `(start, len)` and
+`mark_slots_read(len)`. `len` uses `wrap_distance(masked head, tail)`;
+`is_empty` compares masked head and tail for equality. Both are approximate
+under concurrency and never dereference a block. The ring head index also
+carries `HEAD_HAS_NEXT` below `HEAD_SWITCH`, and `INDEX_MASK = HEAD_HAS_NEXT -
+1` (wrap ~2^62 on 64-bit / ~2^30 on 32-bit); `pop_with_tail`/`bulk_pop` lazily
+load the tail only when the hint is clear (see "2026-12-25 spmc `has_next`
+optimization").
 
 ### spmc performance (HEAD with BLOCK_SHIFT=5, 3-round medians)
+
+The "Current" columns below are from the ring-index backend that was default
+at measurement time (with `BLOCK_SHIFT = 5`); master now defaults to legacy
+with `BLOCK_SHIFT = 6` (see the 2026-12-21 spmc update table above for legacy
+numbers).
 
 Previous data, measured on Windows:
 
@@ -485,62 +679,108 @@ than origin on single/1p1c, roughly tied on bulk, and ~26% slower on 1p2c
 - shift 6: single 10.8 ns, 1p1c 13.15 ms, 1p2c 28.2 ms, bulk 6.27 ms
 - shift 7: single 10.7 ns, 1p1c 13.09 ms, 1p2c 26.6 ms, bulk 4.20 ms
 Tradeoffs: `BLOCK_SIZE` is public, `bulk_pop` returns `SmallVec<[T; BLOCK_SIZE]>`
-on stack, larger blocks waste memory for small queues/large T. User chose keep 5.
+on stack, larger blocks waste memory for small queues/large T. The user kept 5
+at the time; the 2026-12-21 spmc update later settled on `BLOCK_SHIFT = 6`
+(current on master).
 
-Remaining spmc weakness: public `Queue::pop` with many consumers (`1p2c`) is
-slower than the old packed-pointer design because block-boundary handoff needs
-two stores (`head.block` + `head.index`) and consumers spin on the switch.
-Crossbeam has the same boundary handoff issue and is much slower here; `may`
-itself uses `bulk_pop`/`local_pop`, not concurrent public `pop`.
+Remaining spmc weakness (ring backend only): public `Queue::pop` with many
+consumers (`1p2c`) is slower than the old packed-pointer design because
+block-boundary handoff needs two stores (`head.block` + `head.index`) and
+consumers spin on the switch. Crossbeam has the same boundary handoff issue
+and is much slower here; `may` itself uses `bulk_pop`/`local_pop`, not
+concurrent public `pop`. The default legacy backend restores the original
+packed-pointer `1p2c` performance (see the 2026-12-21 spmc update table).
 
-## Current mpsc design (`may_queue/src/mpsc.rs`)
+## Current mpsc design (`may_queue/src/mpsc/`)
 
-- `Tail<T>` has separate `CachePadded<AtomicUsize>` ring index and
-  `CachePadded<AtomicPtr<BlockNode<T>>>` block hint (intentionally different
-  from spmc's single padded `Head`; see rejected layout experiment above).
-- `TAIL_SWITCH = 1 << (usize::BITS - 1)`, `INDEX_MASK = TAIL_SWITCH - 1`;
-  indices wrap within `0..TAIL_SWITCH` via `wrap_distance`.
-- `Head<T>` (renamed from `Position`) holds the single-consumer next-pop ring
-  index and block pointer; atomics exist for interior mutability behind
-  `&self` and concurrent `len` reads; unlike `spmc::Head` it is not
-  `CachePadded` and has no switch bit.
-- `BlockNode<T>` no longer has `start`; fields are `data: [Slot<T>; BLOCK_SIZE]`
-  (each slot has `value` + `ready: AtomicUsize`) and `next: AtomicPtr`.
-- Producer `push`:
-  - CAS `tail.index` on the masked next index (top bit `TAIL_SWITCH` during
-    block transition). Wrap to 0 happens at `INDEX_MASK` (last slot of a block,
-    `id == BLOCK_MASK`) and reuses the normal switch handoff.
-  - Loads `tail.block` hint only when `block_start` changes (cached across CAS
-    retries, reset while switch is set).
-  - Slot 0 producer preallocates the next-next block via `ensure_next_next`
-    (CAS `next.next: null -> new_block`) before publishing slot 0 and outside
-    the boundary switch.
-  - Last-slot producer sets `TAIL_SWITCH`, checks/falls back with
-    `ensure_next_next`, stores `tail.block = next_block`, stores masked
-    `new_index` Release to clear switch, then publishes last slot value.
-- `push_index()` is `tail.index.load(Acquire) & INDEX_MASK`, no block
-  dereference.
-- `pop`/`bulk_pop` are `unsafe fn` requiring single-consumer use; `peek` is an
-  `unsafe fn` on `Queue` requiring single-consumer access and no pop while the
-  reference is held, and is exposed safely as `Receiver::peek` (borrow tied via
-  `&mut self`, `Receiver` is `!Sync`) and `Receiver::peek_with` (closure scoped,
-  guarded by a `Cell<bool>` reentrancy flag). `len`/`is_empty` remain safe and
-  only read atomic indices; `len` is `wrap_distance(head, push_index)` and
-  `is_empty` uses equality. Split API: cloneable `Sender` (`Send + Sync` for
-  `T: Send`), `!Sync` `Receiver` (`pop`/`bulk_pop` take `&self`), `channel`.
-- `bulk_pop`: `fast_bulk_pop` tries ready slots within the current block,
-  masks `new_index`, and moves/frees block when `new_index & BLOCK_MASK == 0`;
-  fallback combines `wrap_distance(pop_index, push_index)` capped at
-  `BLOCK_SIZE - offset` with `copy_to_bulk(pop, len)`. `bulk_end` was removed.
-- `Queue::drop` drains via unsafe `pop`; expects equal masked head/tail index
-  and block; frees final block, its next block, and `next.next` if non-null
-  (slot-0 preallocation may leave one extra prefetched block).
-- Consumer frees a completed block immediately at the boundary: it loads
-  `head.next`, stores `head.block = next`, then drops the old block. The old
-  `old_block` one-block delayed reclamation was removed: producers read
-  `block.next` and run `ensure_next_next` before publishing the last slot
-  ready, so no producer accesses a block after the consumer can finish it.
+`mpsc/mod.rs` holds the public split handles (`Sender`/`Receiver`), `channel`,
+shared constants (`BLOCK_SHIFT = 6`, `BLOCK_SIZE = 64`, `BLOCK_MASK = 63`,
+`READY_SPINS = 4`), stable tests, and nightly benches. Backend selection is
+compile-time:
+
+- `mpsc/legacy.rs` (default, `cfg(not(feature = "ring"))`): the original 0.2.0
+  packed-pointer tail algorithm. `Tail` = `CachePadded` with
+  `ptr: AtomicPtr<BlockNode<T>>` packing `(block | id)` and
+  `TAIL_SWITCH = 1 << BLOCK_SHIFT` (bit 6), plus `block_start: AtomicUsize`;
+  `Head` is unpadded with `index: AtomicUsize` + `block: AtomicPtr`;
+  `BlockNode` is `#[repr(align(128))]` with `data: [Slot<T>; BLOCK_SIZE]`
+  (`value` + `ready: AtomicUsize`), `next`, and `start: usize`.
+- `mpsc/ring.rs` (`cfg(feature = "ring")`): the ring-index + block-hint
+  algorithm. `Tail` has separate `CachePadded<AtomicUsize>` `index` and
+  `CachePadded<AtomicPtr<BlockNode<T>>>` `block` hint (intentionally different
+  from spmc's single padded `Head`; see rejected layout experiment above);
+  `TAIL_SWITCH = 1 << (usize::BITS - 1)`, `INDEX_MASK = TAIL_SWITCH - 1`,
+  `wrap_distance`. `Head` is unpadded (`index` + `block`) and has no switch
+  bit. `BlockNode` has `data`, `next`, and no `start`. Its wrap tests live
+  under `mpsc::ring::tests` (`index_wrap`,
+  `drop_drops_every_value_once_across_wrap`).
+
+Legacy `Queue` behavior on master:
+
+- `Queue::new` is a `const fn` with null pointers (`3216652`). The first
+  `push` claims `TAIL_SWITCH` as an initialization lock on the null tail,
+  allocates block 0 and block 1, links `init.next = next` Relaxed, stores
+  `head.block` Release, stores `tail.ptr = pack(init_block, 1)` Release
+  (claiming slot 0), preallocates the next-next block via `ensure_next_next`,
+  then publishes slot 0. `BlockNode::new` uses `alloc_zeroed` to avoid
+  materializing a block on the stack; `Drop` drains item-wise via unsafe
+  `pop`, returns early when no block was allocated, and otherwise frees the
+  final block, its next block, and `next.next` if non-null (slot-0
+  preallocation may leave one extra prefetched block).
+- Producer `push` CASes `tail.ptr`: if `id < BLOCK_MASK` the new tail is
+  `pack(block, id + 1)`, otherwise the target sets `TAIL_SWITCH`. The slot-0
+  producer preallocates the next-next block via `ensure_next_next(block.next)`
+  (CAS `next.next: null -> new_block`) outside the boundary switch. The
+  last-slot producer sets the switch, runs the `ensure_next_next` fallback,
+  stores `block_start = block.start + BLOCK_SIZE` Release, stores
+  `tail.ptr = next_block` Release (clearing the switch), then publishes the
+  last slot value (`block.set` writes the value then stores `ready` Release).
+  `block_start` is always stored before `tail.ptr`, keeping it monotonic while
+  the switch blocks other producers.
+- `push_index()` loads `block_start` Acquire and `tail.ptr` Acquire, treating
+  the slot offset as 0 while the switch bit is set; it never dereferences a
+  block snapshot.
+- `pop`/`bulk_pop` are `unsafe fn` requiring single-consumer use. `pop` uses
+  `unsync_load` on `head.index`/`head.block`; if the head slot is not ready it
+  spins `READY_SPINS = 4` iterations on the slot's `ready` flag before
+  consulting `push_index()` (returning `None` if `pop_index >= push_index`,
+  otherwise spinning in `get` until the producer publishes). It then stores
+  `head.index = pop_index + 1` Release. At a block boundary it loads
+  `head.next`, stores `head.block = next` Relaxed, and frees the old block
+  immediately; producers install `next` and run `ensure_next_next` before
+  publishing the last slot ready, so no producer can still access the old
+  block (the old `old_block` one-block-delayed reclamation was removed).
+  `bulk_pop`'s `fast_bulk_pop` tries ready slots within the current block,
+  masks `new_index`, and moves/frees the block when `new_index & BLOCK_MASK ==
+  0`; the fallback combines `bulk_end(pop_index, push_index)` capped at the
+  block boundary with `copy_to_bulk`.
+- `len`/`is_empty` are safe and approximate: `push_index().saturating_sub(
+  head.index.load(Acquire))`; `is_empty` is `len() == 0`.
+- `peek` is an `unsafe fn` on `Queue` requiring single-consumer access and no
+  pop while the reference is held, and is exposed safely as `Receiver::peek`
+  (borrow tied via `&mut self`, `Receiver` is `!Sync`) and
+  `Receiver::peek_with` (closure scoped, guarded by a `Cell<bool>` reentrancy
+  flag; `pop`/`bulk_pop` panic inside it). Split API: cloneable `Sender`
+  (`Send + Sync` for `T: Send`), `!Sync` `Receiver` (`pop`/`bulk_pop` take
+  `&self`), `channel`.
 - `mpsc_list.rs` was removed; `mpsc_list_v1.rs` remains (used by `timeout_list`).
+
+Ring `Queue` behavior (same public API): `push` CASes `tail.index` on the
+masked next index (top bit `TAIL_SWITCH` during a block transition); wrap to 0
+happens at `INDEX_MASK` (last slot of a block, `id == BLOCK_MASK`) and reuses
+the normal switch handoff. It loads the `tail.block` hint only when
+`block_start` changes (cached across CAS retries, reset while switch is set);
+the slot-0 producer preallocates the next-next block via `ensure_next_next`
+before publishing slot 0, and the last-slot producer sets `TAIL_SWITCH`,
+runs the `ensure_next_next` fallback, stores `tail.block = next_block`,
+stores the masked `new_index` Release to clear the switch, then publishes the
+last slot value. `push_index()` is `tail.index.load(Acquire) & INDEX_MASK`
+with no block dereference. `pop`/`bulk_pop` use the same `READY_SPINS = 4`
+slot-ready spin before consulting `push_index()`; `len` is
+`wrap_distance(head, push_index)` and `is_empty` uses equality. The ring
+backend has the same `Drop` block cleanup (final block, next block, and
+`next.next` if non-null) and caps its bulk fallback at `BLOCK_SIZE - offset`
+before `copy_to_bulk(pop, len)` (no `bulk_end` helper).
 
 ### mpsc call-site updates for unsafe pop/bulk_pop
 
@@ -552,10 +792,17 @@ Safety comments were added at all callers:
 - `src/cqueue.rs`: `Cqueue::poll` documented single poller; `ev_queue.pop`.
 - `src/timeout_list.rs`: timer thread is sole consumer of `remove_list`.
 - `src/io/sys/unix/select_loop.rs`: shard-owning thread drains `free_ev`.
-- `may_queue/src/mpsc.rs` tests/benches and
+- `may_queue/src/mpsc/{mod,legacy,ring}.rs` tests/benches and
   `may_queue/tests/block_alloc_stack.rs`.
 
 ### mpsc performance (3-round medians, high variance)
+
+The "Current" columns below are from the ring-index backend that was default
+at measurement time; master now defaults to legacy (the original 0.2.0
+packed-pointer algorithm plus `block_start`, `ensure_next_next`, and
+`READY_SPINS`), so the `Origin` column is the closest historical baseline for
+current `mpsc` performance. No fresh multi-round legacy numbers are recorded
+on master yet.
 
 Previous data, measured on Windows:
 
@@ -586,77 +833,213 @@ After removing `old_block` (3 rounds on the same host): `multi_1p1c_test`
 51.8 ms). Compared with the pre-removal numbers above, 1p1c is unchanged
 (within noise) and 2p1c improved ~6.6% (34.31 -> 32.06 ms).
 
-Windows: mpsc is ~1.9x faster than crossbeam on 2p1c, but ~20–25% slower on
-1p1c in the latest medians (high variance; run multiple alternating rounds with
-crossbeam control rows). Linux: current is ~2.0x faster than crossbeam on 1p1c
-and ~1.5x faster on 2p1c, but origin is faster than current on every
-multi-threaded bench (1p1c ~9%, 2p1c ~20%, bulk_pop_1p1c ~7%, bulk_2p1c ~27%).
-Cross-binary crossbeam controls differed by ~6–12%, so the 2p1c and bulk_2p1c
-gaps look real (rounds were fairly consistent); unlike Windows, where current
-was ~11% faster than origin on 2p1c. `mpsc` `BLOCK_SHIFT` stays 6 unless
-intentionally changing public `BLOCK_SIZE`.
+Windows (ring backend): mpsc is ~1.9x faster than crossbeam on 2p1c, but
+~20–25% slower on 1p1c in the latest medians (high variance; run multiple
+alternating rounds with crossbeam control rows). Linux (ring backend):
+current was ~2.0x faster than crossbeam on 1p1c and ~1.5x faster on 2p1c, but
+origin was faster than the ring backend on every multi-threaded bench (1p1c
+~9%, 2p1c ~20%, bulk_pop_1p1c ~7%, bulk_2p1c ~27%). Cross-binary crossbeam
+controls differed by ~6–12%, so the 2p1c and bulk_2p1c gaps look real (rounds
+were fairly consistent); unlike Windows, where the ring backend was ~11%
+faster than origin on 2p1c. Master now defaults to legacy; re-benchmark
+legacy against origin/crossbeam before citing these ring rows. `mpsc`
+`BLOCK_SHIFT` stays 6 unless intentionally changing public `BLOCK_SIZE`.
 
 ## Open items / next steps
 
-1. **Release/versioning**: `may_queue` bumped to `0.3.0`, root `Cargo.toml`
-   constraint updated to `"0.3"`, `may_queue/CHANGES.md` `[Unreleased]`
-   promoted to `0.3.0`, root `CHANGES.md` Unreleased entry added, tagged
-   `may_queue_0.3.0`. Still decide `may` version when releasing `may`
-   (`0.4.0` recommended if re-exported breaking API counts; `0.3.54`
-   otherwise). Note `may_queue/CHANGES.md` now uses Keep a Changelog format;
-   root `CHANGES.md` was also converted (dates derived from git tags; tag
-   `0.3.0` shows `2016-12-29` before `0.2.0`, an existing tag-date anomaly).
-2. **mpsc perf**: Linux beats crossbeam on both 1p1c (~2.0x) and 2p1c
-   (~1.5x), while Windows 1p1c is still ~20–25% slower than crossbeam; verify
-   with more rounds. On Linux, before `old_block` removal current was ~9–27%
-   slower than origin on multi-threaded benches; after removal 1p1c is still
-   ~8.5% slower than origin, 2p1c ~12% slower (bulk benches not rerun).
-   Potential ideas: reduce producer slot-0 preallocation cost /
-   `ensure_next_next` CAS, reconsider boundary handoff cost, check
-   slot-ready/consumer overhead. Keep `mpsc` `BLOCK_SHIFT` at 6.
-   The original 0.2.0 packed-pointer tail algorithm still works under
-   consumer-only `len`/`is_empty` and remains the fastest baseline; since
-   performance is the first priority, consider restoring it or matching its
-   handoff layout to close the gap (accepting the provenance/Miri caveat).
-3. **spmc**: public concurrent `Queue::pop` (`1p2c`) remains slower than origin
-   on both platforms (Linux 24.50 ms vs 19.46 ms, ~26%; Windows 30.9 ms vs
-   22.1 ms, ~40%), though still faster than crossbeam (Linux 39.6 ms). Internal
-   `may` scheduler uses `local_pop`/`bulk_pop` and benefits (Linux single/1p1c
-   faster than origin, bulk roughly tied). If further optimization is desired,
-   focus on boundary handoff / block-pointer transfer without reintroducing
-   pointer ABA. The original 0.2.0 packed-pointer head still works under its
-   usage constraints (single producer, `len` unsafe) and is faster on public
-   `1p2c`; since performance is the first priority, consider recovering its
-   head-handoff layout (accepting provenance/Miri and stale-snapshot caveats)
-   or matching its `1p2c` speed in the index design.
-4. **32-bit soundness**: ring masking removed the deterministic switch-bit
-   stall, but indices repeat every ~2^31 pushes on 32-bit. A thread stalled
-   across a full cycle could still hit stale-snapshot ABA (theoretical, accepted
-   and documented in `TAIL_SWITCH`/`HEAD_SWITCH`). If strict soundness is
-   required, revisit 64-bit `Index`/`AtomicIndex` (`AtomicU64` where
-   available) or `portable-atomic`; see rejected approaches.
-5. **Full Miri**: the boxed `AtomicOption` fallback now stores the boxed value
+1. **Release/versioning**: `may_queue` 0.3.1 is released and tagged
+   `may_queue_0.3.1` (`b6853b0`); root `Cargo.toml` pins
+   `may_queue = { version = "0.3.1", path = "may_queue" }`. Root `may` is still
+   `0.3.54` (tag `0.3.54` at `72d3b6a`); master has unreleased post-tag commits
+   (`420de42`, `bde88a3`, `7d67f9b`, `d0c001a`, `1410cf3`, `336009d`). Root
+   `CHANGES.md` has no `[Unreleased]` section at the top and its `0.3.54`
+   entry was edited to include the `may_queue` 0.3.1/mpmc bullet; decide
+   whether to release `may` 0.4.0 (strict semver if the re-exported breaking
+   API counts) or `0.3.55`, and consider adding an `[Unreleased]` section for
+   post-tag commits. `may_queue/CHANGES.md` `[Unreleased]` is empty.
+2. **mpsc perf**: master now defaults to `legacy` (original packed-pointer tail
+   + `block_start` + `ensure_next_next` + `READY_SPINS`), so the earlier ring
+   backend gap vs origin no longer applies directly. Run fresh alternating
+   rounds of `legacy` vs crossbeam controls on Linux and Windows (especially
+   Windows 1p1c) and record the numbers. The `ring` backend stays behind the
+   `ring` feature; its measured rows remain in "mpsc performance". Keep `mpsc`
+   `BLOCK_SHIFT` at 6.
+3. **spmc**: master now defaults to `legacy`, recovering the original public
+   `pop` `1p2c` performance (see the 2026-12-21 spmc update table: Windows
+   23.75 ms vs crossbeam 56.91 ms; WSL2 25.6-26.3 ms vs crossbeam 46.3-47.8
+   ms). `spmc::legacy::Queue::push` is `#[inline(always)]` (`7d67f9b`) for the
+   scheduler local-queue yield path. The `ring` backend stays behind the `ring`
+   feature and retains the old `1p2c` weakness on partial blocks; the
+   2026-12-25 `has_next` optimization is implemented in both backends (working
+   tree, see the section below) and gives a large `pop` win when the producer
+   is ahead. Fresh multi-round benchmarks of legacy on master (Linux + Windows)
+   are still worth recording.
+4. **32-bit soundness**: the `ring` backends mask indices into the
+   `0..SWITCH` ring, so indices repeat every ~2^31 pushes (`mpsc` ring) or
+   ~2^30 pushes (`spmc` ring and `mpmc`) on 32-bit; a thread stalled across a
+   full cycle could hit stale-snapshot ABA (theoretical, accepted and
+   documented). The default `legacy` backends use the switch bit at
+   `1 << BLOCK_SHIFT` (bit 6) and 128-byte block alignment on 32-bit (256-byte
+   for `spmc` on 64-bit, where bit 7 is `HEAD_HAS_NEXT`), so they build on
+   32-bit too, with the accepted provenance/pointer-ABA caveat. `mpmc`'s head
+   ring wraps at `HEAD_HAS_NEXT` (~2^30 on 32-bit) and its tail keeps the
+   packed-pointer provenance caveat. If strict soundness is required, revisit
+   64-bit `Index`/`AtomicIndex` (`AtomicU64` where available) or
+   `portable-atomic`; see rejected approaches.
+5. **Full Miri**: the boxed `AtomicOption` fallback stores the boxed value
    behind an `AtomicPtr`, preserving pointer provenance, so the pre-existing
    `atomic_option::tests::boxed_concurrent_hand_off` Miri failure is fixed;
    `cargo +nightly miri test -p may_queue --lib` and
-   `cargo +nightly miri test -p may_queue --test block_alloc_stack` pass.
-   Targeted mpsc/spmc wrap and stress tests also pass (see commands below).
+   `cargo +nightly miri test -p may_queue --test block_alloc_stack` pass
+   (re-verify after `527ae5e`/`3216652`/`7d67f9b`). Ring wrap tests require
+   `--features ring` and live at `mpsc::ring::tests::index_wrap` /
+   `spmc::ring::tests::index_wrap` (verified on this checkout). The default
+   legacy packed-pointer backends carry the accepted provenance/ABA caveat
+   documented in their module docs.
 6. **`mpsc_list_v1.rs`** remains untouched and was not reviewed for
    ABA/reclamation issues in this pass; `mpsc_list.rs` was removed.
-7. **Minor docs**: `mpsc::Queue::len` doc could note approximate under
-   concurrency like `spmc`/`spsc`; root `docs/` is excluded from published
+7. **Minor docs**: `mpsc::Queue::len` now documents approximate semantics
+   (resolved). Some backend struct docs still say "On 64-bit targets this
+   uses..." in `mpsc/legacy.rs` and `spmc/legacy.rs` and "On non-64-bit
+   targets..." in the `ring` files even though backend selection is now the
+   `ring` feature on all targets; root `docs/` is excluded from published
    crate package.
-8. **mpmc**: the single hybrid backend is implemented and tested (stable
-   tests and Miri on key concurrent tests). Open: if many-consumer contention
-   shows up, consider replacing the shared block-level `used` fetch_sub with
-   per-slot read state (prototyped; per-slot/contiguous layouts fixed the
-   pop-only imbalance but regressed 4p4c/bulk benchmarks, so reverted);
-   consider a `has_next`-aware `is_empty` fast path.
+8. **mpmc**: the single hybrid backend is implemented and tested (stable tests,
+   `mpmc_stress`, and Miri on key concurrent tests). The `mpmc` ring backend
+   was removed (`fd4ba78`); `c454691` and `5d79887` added Release spare links,
+   Relaxed `head_index` loads, and reverse-order bulk fill. `mpmc_stress`
+   supports `--backend may|crossbeam`, `--max-len` backpressure, default
+   4p/4c/60 s, and spin-then-sleep `wait_backoff`. Open: if many-consumer
+   contention shows up, consider replacing the shared block-level `used`
+   fetch_sub with per-slot read state (prototyped; per-slot/contiguous layouts
+   fixed the pop-only imbalance but regressed 4p4c/bulk benchmarks, so
+   reverted); consider a `has_next`-aware `is_empty` fast path; re-benchmark
+   after the 2026-12-23 tweaks.
+
+## 2026-12-25 mpsc `has_next` experiment (no code change)
+
+Question: `mpmc`'s `HEAD_HAS_NEXT` hint gave a large win there; the consumer
+was suspected to be slower than producers in `mpsc`, so could the same trick
+speed up `mpsc` (single consumer)? Experiments on Windows i7-12700H (release
+builds of `mpsc_probe`, alternating baseline HEAD vs patched binaries, 1M
+`usize` items, medians of 5 rounds):
+
+- **Producer vs consumer single-thread throughput**: producer-only push took
+  ~9.5-11.7 ms (~10-12 ns/item); consumer-only pop on a prefilled queue took
+  ~4.1-4.5 ms on the same thread and ~4.8-5.0 ms from another thread
+  (~4-5 ns/item). In 1p1c probes the sampled max queue length stayed ~500-800
+  items out of 1M, and total time matched producer throughput: the single
+  consumer is not slower than a producer for trivial work. Multi-producer
+  push does not scale past one producer either (producer-only: 1p 9.5 ms,
+  4p 9.5 ms, 8p 10.5 ms, 16p 13 ms), so the contended tail CAS is the
+  bottleneck. A consumer that looks slower is usually doing extra per-item
+  work or is tight-polling an empty queue; `bulk_pop` was only ~5-8% faster
+  than `pop` at 1-8 producers in these probes and tied at 16 producers.
+- **Variant A — producer marks `BlockNode::full`**: the last-slot producer
+  stores `full = 1`; `pop`/`bulk_pop` check it on the slow (not-ready) path to
+  skip `READY_SPINS`/`push_index()` and wait on the slot ready flag. Tests
+  passed on both backends, but A/B probes showed ~10-20% slower at 4-16
+  producers for both `pop` and `bulk_pop` (probably because the consumer's
+  `full` loads share the block header cache line with `next`/`start` that
+  producers touch at block boundaries). Rejected.
+- **Variant B — consumer-local `Head::has_next`**: `has_next` is set lazily
+  from `push_index()` on the slow path (`push_index >= block_start +
+  BLOCK_SIZE`, or ring `wrap_distance(pop_index, push_index) >= BLOCK_SIZE -
+  id`), reset when the head crosses a block boundary, and skips `READY_SPINS` +
+  tail load when set. Tests passed on both backends (including ring wrap
+  tests), but A/B medians were within noise / slightly worse overall (no
+  consistent win, ~+5% at 1p, mixed at 4-8p, +17% at 16p pop_backoff).
+  Rejected.
+
+Why `has_next` helps `mpmc` far more than `mpsc`: `mpmc` has multiple
+consumers and its `bulk_pop` must load `tail` to compute the available batch
+length on every call; `mpsc` has one consumer, its ready-slot fast path never
+reads the tail, and `mpsc::bulk_pop` already scans slot ready flags
+(`fast_bulk_pop`) without touching the tail. In `mpsc` the tail load is only
+needed on the empty/claimed slow path, and the hint saved too little there to
+pay for the extra check/reset. The probe and patches were not kept; source is
+unchanged from HEAD. Note for benchmarks on this machine: 20 producer threads
++ 1 consumer oversubscribes 20 logical CPUs and produces large outliers; use
+<=16 producers or many alternating rounds.
+
+## 2026-12-25 spmc `has_next` optimization
+
+Unlike `mpsc` (where a single consumer is faster than the producer and a
+`has_next`/`full` hint did not pay off), `spmc`'s consumer side was the
+bottleneck. On Windows, 1M `usize` probe medians: producer-only push ~4.2-4.5
+ms (~4 ns/item), single consumer `pop` on a prefilled queue ~13-15 ms (~13-15
+ns/item), `bulk_pop` ~7.5-8.5 ms; streaming 1p1c `pop` ~14-15 ms (with 2-4
+consumers ~15-20 ms), while 1p1c `bulk_pop` streaming ~4.3 ms. Causes: every `pop`
+loaded `tail.index` + `tail.block` (producer-hot line) and `rollback_head`
+loaded `tail.index` again; `bulk_pop` loaded the tail snapshots on every call;
+`used.fetch_sub` per pop adds block-level contention.
+
+Implemented the `has_next` hint in both `spmc` backends (working tree, not
+committed):
+
+- **`spmc/legacy.rs` (default)**: `HEAD_HAS_NEXT = 1 << (BLOCK_SHIFT + 1)` is
+  bit 7 of the packed head word on 64-bit targets (blocks are 256-byte aligned
+  there so bit 7 is free; on 32-bit the flag is 0 and blocks stay 128-byte
+  aligned, keeping the original tail-snapshot path). `pack_next`/`head_has_next`
+  set/test the bit; `unpack` masks it. When a consumer crosses into the next
+  block it computes `tail_index >= next_start + BLOCK_SIZE` from a fresh
+  `tail.index` load and encodes that in the new head word. While the hint is
+  set, `pop`/`local_pop`/`bulk_pop` lazily skip the `tail.index`/`tail.block`
+  snapshots, empty check and rollback check, and consume the rest of the block
+  (bulk claims the whole remainder with `HEAD_SWITCH`); the tail is read once
+  per block at the next handoff. `pop` also skips `rollback_head` when its
+  `push_index` snapshot already shows `pop_index < push_index`, and
+  `pop`/`local_pop`/`bulk_pop` are marked `#[inline]` (without `#[inline]` the
+  larger `pop`/`bulk_pop` stopped inlining into small callers and the
+  `single_thread_test`/streaming bulk probes regressed).
+- **`spmc/ring.rs` (`feature = "ring"`)**: `HEAD_HAS_NEXT = 1 << (BITS - 2)`
+  sits below `HEAD_SWITCH` in the ring head index; `INDEX_MASK = HEAD_HAS_NEXT
+  - 1` so the ring wraps at ~2^62 on 64-bit / ~2^30 on 32-bit (same as
+  `mpmc`; `index_wrap` test now starts at `HEAD_HAS_NEXT - BLOCK_SIZE`).
+  `pop_with_tail`/`bulk_pop` lazily load the tail only when the hint is clear;
+  at a block handoff the winner computes `wrap_distance(next_start,
+  tail_index) >= BLOCK_SIZE` and stores the new head index with the flag. The
+  ring backend keeps its lazy tail load on every non-hint path and recomputes
+  the hint once per block.
+
+Measurements (Windows i7-12700H; `cargo +nightly bench -p may_queue --
+spmc::test`, two alternating rounds vs clean HEAD; medians/values):
+
+| Bench | Baseline | Patched |
+|---|---:|---:|
+| `multi_1p1c_test` | 13.88 / 14.40 ms | 5.40 / 5.47 ms |
+| `multi_1p2c_test` | 11.64 / 12.47 ms | 12.53 / 12.99 ms (tie/noise) |
+| `bulk_1p2c_test` | 8.47 / 9.40 ms | 8.19 / 8.20 ms |
+| `single_thread_test` | 4.47 / 4.48 ns | 4.63-4.93 ns (after `#[inline]`; was ~5.9 without) |
+| crossbeam 1p1c control | 8.02 / 8.06 ms | 8.02 / 8.08 ms |
+| crossbeam 1p2c control | 32.1 / 32.4 ms | 32.1 / 32.4 ms |
+
+Pinned streaming probes (alternating rounds, 1M items, `pop` unless noted):
+`stream_pop` c=1/2/4 was ~45-50% faster than baseline on legacy and ~37-45%
+faster on ring; `prefill_pop`/`prefill_bulk` were roughly tied (+/- a few
+percent, small regressions on some runs); streaming `bulk_pop` was neutral
+within noise (and sometimes noisy +/- due to thread scheduling) because
+`bulk_pop` in spmc already consumes ready blocks in batches. The legacy probe
+also checked the producer `pushed_all` time: with `has_next` the consumer no
+longer stalls the producer on the contended tail line. `single_thread_test`
+is the only measured regression (a few percent after `#[inline]`), from the
+extra flag branch on the non-full path.
+
+Correctness checks: `cargo test -p may_queue` (80+4+8 pass),
+`cargo test -p may_queue --all-features` (83+4+8 pass), and Miri
+`spmc::tests::queue_boundaries`, `spmc::tests::bulk_pop_boundaries`, and
+`spmc::ring::tests::index_wrap` pass. The legacy packed-pointer
+provenance/ABA caveat is unchanged; `HEAD_HAS_NEXT` uses the 64-bit alignment
+free bit 7, not a pointer bit, so it adds no new provenance issue. 32-bit
+targets compile with the hint disabled in legacy and enabled (bit below
+`HEAD_SWITCH`) in ring; no 32-bit target toolchain is installed on this
+machine to run that check locally.
 
 ## Verification commands
 
 ```powershell
 cargo test -p may_queue
+cargo test -p may_queue --features ring
 cargo test -p may_queue --no-default-features
 cargo test -p may_queue --all-features
 cargo +nightly test -p may_queue
@@ -668,8 +1051,9 @@ cargo check -p may_queue --target armv7-unknown-linux-gnueabihf
 $env:RUSTDOCFLAGS = "-D warnings"; cargo doc -p may_queue --no-deps
 cargo test --lib sync::mpsc
 cargo test --test schedule
-cargo +nightly miri test -p may_queue --lib mpsc::tests::index_wrap
-cargo +nightly miri test -p may_queue --lib spmc::tests::index_wrap
+cargo +nightly miri test -p may_queue --lib --features ring mpsc::ring::tests::index_wrap
+cargo +nightly miri test -p may_queue --lib --features ring spmc::ring::tests::index_wrap
+cargo +nightly miri test -p may_queue --lib --features ring drop_drops_every_value_once_across_wrap
 cargo +nightly miri test -p may_queue --lib spmc::tests::local_and_steal_stress
 cargo +nightly miri test -p may_queue --lib mpsc::test::multi_2p1c_test
 cargo +nightly miri test -p may_queue --lib spmc::tests::queue_boundaries
@@ -681,11 +1065,13 @@ cargo +nightly miri test -p may_queue --lib mpsc::test::bulk_2p1c_test
 cargo +nightly bench -p may_queue -- spmc::test
 cargo +nightly bench -p may_queue -- mpsc::test
 cargo test -p may_queue --lib mpmc
-cargo test -p may_queue --lib --features ring mpmc
+cargo test -p may_queue --all-features --lib mpmc
 cargo +nightly miri test -p may_queue --lib mpmc::tests::reuse_after_empty
 cargo +nightly miri test -p may_queue --lib mpmc::tests::multi_producer_consumer
 cargo +nightly miri test -p may_queue --lib mpmc::tests::multi_consumer_bulk_pop
 cargo +nightly bench -p may_queue -- mpmc::test
+cargo run --release -p may_queue --example mpmc_stress -- --seconds 60
+cargo run --release -p may_queue --example mpmc_stress -- --backend crossbeam --seconds 60
 ```
 
 Note: benchmark numbers fluctuate significantly on this machine; use multiple

@@ -2,9 +2,15 @@
 //!
 //! The head is a single atomic word packing the block address in the upper
 //! bits, the slot id in the low [`BLOCK_SHIFT`](super::BLOCK_SHIFT) bits, and
-//! a switch lock in the bit just above the slot id (`BlockNode` is 128-byte
-//! aligned so that bit is free on every target). The switch lock is held
-//! while a consumer moves the head to the next block.
+//! a switch lock in the bit just above the slot id; on 64-bit targets the next
+//! bit is a `HEAD_HAS_NEXT` hint (`BlockNode` is 256-byte aligned on 64-bit
+//! targets and 128-byte aligned on 32-bit targets so those bits are free). The
+//! switch lock is held while a consumer moves the head to the next block.
+//!
+//! `HEAD_HAS_NEXT` marks a head block that is known to be completely pushed by
+//! the producer (the same hint `mpmc` uses). Consumers then skip the
+//! producer-hot tail snapshots and the rollback check while consuming that
+//! block, only refreshing the tail when the head crosses into the next block.
 //!
 //! This is the fastest measured implementation (performance is the first
 //! priority), with the caveats documented in `docs/queue_handoff.md`:
@@ -37,12 +43,28 @@ use super::{BLOCK_MASK, BLOCK_SHIFT, BLOCK_SIZE};
 /// lock while the last-slot consumer installs the next block.
 const HEAD_SWITCH: usize = 1usize << BLOCK_SHIFT;
 
-// `BlockNode` must be aligned enough for the low slot-id bits and the switch
-// bit of a block pointer to be free, and the switch bit must not overlap the
-// slot id.
+/// Bit just above `HEAD_SWITCH` in the packed head, set when the current head
+/// block is known to be completely pushed by the producer (the `has_next`
+/// hint from `mpmc`).
+///
+/// When set, `pop`/`local_pop`/`bulk_pop` can consume the remaining slots of
+/// the head block without loading the producer-hot tail index or running the
+/// rollback check. The flag travels in the packed head word so it is CASed
+/// together with the head position. It is only used on 64-bit targets, where
+/// blocks are 256-byte aligned so bit 7 is free; on 32-bit targets the flag is
+/// disabled and the original tail-snapshot path is always used.
+const HEAD_HAS_NEXT: usize = if usize::BITS >= 64 {
+    1usize << (BLOCK_SHIFT + 1)
+} else {
+    0
+};
+
+// `BlockNode` must be aligned enough for the low slot-id bits, the switch bit
+// and the has-next hint to be free, and they must not overlap the slot id.
 const _: () = assert!(BLOCK_SIZE <= std::mem::align_of::<BlockNode<()>>());
 const _: () = assert!(HEAD_SWITCH > BLOCK_MASK);
 const _: () = assert!(HEAD_SWITCH < std::mem::align_of::<BlockNode<()>>());
+const _: () = assert!(HEAD_HAS_NEXT < std::mem::align_of::<BlockNode<()>>());
 
 /// A slot in a block.
 struct Slot<T> {
@@ -53,7 +75,8 @@ struct Slot<T> {
 /// a block node contains a bunch of items stored in a array
 /// this could make the malloc/free not that frequent, also
 /// the array could speed up list operations
-#[repr(align(128))]
+#[cfg_attr(target_pointer_width = "64", repr(align(256)))]
+#[cfg_attr(not(target_pointer_width = "64"), repr(align(128)))]
 struct BlockNode<T> {
     data: [Slot<T>; BLOCK_SIZE],
     used: AtomicUsize,
@@ -132,12 +155,29 @@ impl<T> BlockNode<T> {
 #[inline]
 fn unpack<T>(ptr: *mut BlockNode<T>) -> (*mut BlockNode<T>, usize) {
     let index = ptr.addr() & BLOCK_MASK;
-    (ptr.map_addr(|a| a & !(BLOCK_MASK | HEAD_SWITCH)), index)
+    (
+        ptr.map_addr(|a| a & !(BLOCK_MASK | HEAD_SWITCH | HEAD_HAS_NEXT)),
+        index,
+    )
 }
 
 #[inline]
 fn pack<T>(ptr: *const BlockNode<T>, index: usize) -> *mut BlockNode<T> {
     ptr.cast_mut().map_addr(|a| a | index)
+}
+
+/// Whether the packed head word carries the `HEAD_HAS_NEXT` hint.
+#[inline]
+fn head_has_next<T>(head: *mut BlockNode<T>) -> bool {
+    head.addr() & HEAD_HAS_NEXT != 0
+}
+
+/// Build the packed head for a next block, setting `HEAD_HAS_NEXT` when the
+/// block is already fully pushed by the producer.
+#[inline]
+fn pack_next<T>(ptr: *mut BlockNode<T>, has_next: bool) -> *mut BlockNode<T> {
+    let flag = if has_next { HEAD_HAS_NEXT } else { 0 };
+    ptr.map_addr(|a| a | flag)
 }
 
 /// Consumer position. `ptr` is the packed `(block | id)` word with
@@ -291,32 +331,41 @@ impl<T> Queue<T> {
     }
 
     /// pop from the queue, if it's empty return None
+    #[inline]
     pub fn pop(&self) -> Option<T> {
         let backoff = Backoff::new();
         let mut head = self.head.ptr.load(Ordering::Acquire);
-        let mut push_index = self.tail.index.load(Ordering::Acquire);
-        let mut tail_block = self.tail.block.load(Ordering::Acquire);
 
         loop {
             head = head.map_addr(|a| a & !HEAD_SWITCH);
+            let has_next = head_has_next(head);
             let (block, id) = unpack(head);
             if block.is_null() {
                 std::hint::cold_path();
-                if push_index == 0 {
+                if self.tail.index.load(Ordering::Acquire) == 0 {
                     return None;
                 }
                 backoff.snooze();
                 head = self.head.ptr.load(Ordering::Acquire);
-                push_index = self.tail.index.load(Ordering::Acquire);
-                tail_block = self.tail.block.load(Ordering::Acquire);
                 continue;
             }
-            if std::ptr::eq(block, tail_block) && id >= (push_index & BLOCK_MASK) {
-                return None;
-            }
+            let push_index = if has_next {
+                0
+            } else {
+                // Tail snapshots are only needed when the head block is not
+                // known to be fully pushed; a `HEAD_HAS_NEXT` block skips the
+                // producer-hot tail line entirely.
+                let push_index = self.tail.index.load(Ordering::Acquire);
+                let tail_block = self.tail.block.load(Ordering::Acquire);
+                if std::ptr::eq(block, tail_block) && id >= (push_index & BLOCK_MASK) {
+                    return None;
+                }
+                push_index
+            };
 
+            let flag = if has_next { HEAD_HAS_NEXT } else { 0 };
             let new_head = if id != BLOCK_MASK {
-                pack(block, id + 1)
+                pack(block, (id + 1) | flag)
             } else {
                 head.map_addr(|a| a | HEAD_SWITCH)
             };
@@ -343,16 +392,25 @@ impl<T> Queue<T> {
                     // If the claimed slot has not been pushed yet (stale
                     // tail snapshot or ABA), roll the claim back and report
                     // empty; if the producer pushed it meanwhile, read it
-                    // below.
-                    if self.rollback_head(head, new_head, pop_index + 1) {
+                    // below. A block marked `HEAD_HAS_NEXT` is already fully
+                    // pushed, and `pop_index < push_index` means the snapshot
+                    // already observed the push, so neither needs a tail load.
+                    if !has_next
+                        && pop_index >= push_index
+                        && self.rollback_head(head, new_head, pop_index + 1)
+                    {
                         return None;
                     }
                     if id == BLOCK_MASK {
                         let next = block.next.load(Ordering::Acquire);
+                        let next_start = block_start + BLOCK_SIZE;
+                        let tail_index = self.tail.index.load(Ordering::Acquire);
+                        let next_has_next =
+                            HEAD_HAS_NEXT != 0 && tail_index >= next_start + BLOCK_SIZE;
+                        self.head.start.store(next_start, Ordering::Release);
                         self.head
-                            .start
-                            .store(block_start + BLOCK_SIZE, Ordering::Release);
-                        self.head.ptr.store(next, Ordering::Release);
+                            .ptr
+                            .store(pack_next(next, next_has_next), Ordering::Release);
                     }
                     // get the data
                     let v = block.get(id);
@@ -366,14 +424,13 @@ impl<T> Queue<T> {
                 Err(i) => {
                     head = i;
                     backoff.spin();
-                    push_index = self.tail.index.load(Ordering::Acquire);
-                    tail_block = self.tail.block.load(Ordering::Acquire);
                 }
             }
         }
     }
 
     /// pop from the queue on the producer thread
+    #[inline]
     pub(super) fn local_pop(&self) -> Option<T> {
         let backoff = Backoff::new();
         let mut head = self.head.ptr.load(Ordering::Acquire);
@@ -383,13 +440,15 @@ impl<T> Queue<T> {
 
         loop {
             head = head.map_addr(|a| a & !HEAD_SWITCH);
+            let has_next = head_has_next(head);
             let (block, id) = unpack(head);
-            if std::ptr::eq(block, tail_block) && id >= (push_index & BLOCK_MASK) {
+            if !has_next && std::ptr::eq(block, tail_block) && id >= (push_index & BLOCK_MASK) {
                 return None;
             }
 
+            let flag = if has_next { HEAD_HAS_NEXT } else { 0 };
             let new_head = if id != BLOCK_MASK {
-                pack(block, id + 1)
+                pack(block, (id + 1) | flag)
             } else {
                 head.map_addr(|a| a | HEAD_SWITCH)
             };
@@ -418,16 +477,22 @@ impl<T> Queue<T> {
                     // meanwhile). The `pop_index >= push_index` guard is a
                     // fast path: when the slot is already pushed,
                     // `rollback_head` would return `false` immediately.
-                    if pop_index >= push_index && self.rollback_head(head, new_head, pop_index + 1)
+                    // `HEAD_HAS_NEXT` means the whole block is already pushed.
+                    if !has_next
+                        && pop_index >= push_index
+                        && self.rollback_head(head, new_head, pop_index + 1)
                     {
                         return None;
                     }
                     if id == BLOCK_MASK {
                         let next = block.next.load(Ordering::Acquire);
+                        let next_start = block_start + BLOCK_SIZE;
+                        let next_has_next =
+                            HEAD_HAS_NEXT != 0 && push_index >= next_start + BLOCK_SIZE;
+                        self.head.start.store(next_start, Ordering::Release);
                         self.head
-                            .start
-                            .store(block_start + BLOCK_SIZE, Ordering::Release);
-                        self.head.ptr.store(next, Ordering::Release);
+                            .ptr
+                            .store(pack_next(next, next_has_next), Ordering::Release);
                     }
 
                     // get the data
@@ -453,36 +518,42 @@ impl<T> Queue<T> {
     /// The returned `SmallVec` stores up to `BLOCK_SIZE` values inline, so
     /// calling this with a large `T` on a small stack can use
     /// `size_of::<T>() * BLOCK_SIZE` bytes of stack.
+    #[inline]
     pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         let mut head = self.head.ptr.load(Ordering::Acquire);
-        let mut push_index = self.tail.index.load(Ordering::Acquire);
-        let mut tail_block = self.tail.block.load(Ordering::Acquire);
 
         'outer: loop {
             head = head.map_addr(|a| a & !HEAD_SWITCH);
+            let has_next = head_has_next(head);
             let (block, id) = unpack(head);
             if block.is_null() {
                 std::hint::cold_path();
-                if push_index == 0 {
+                if self.tail.index.load(Ordering::Acquire) == 0 {
                     return SmallVec::new();
                 }
                 head = self.head.ptr.load(Ordering::Acquire);
-                push_index = self.tail.index.load(Ordering::Acquire);
-                tail_block = self.tail.block.load(Ordering::Acquire);
                 continue 'outer;
             }
-            let push_id = push_index & BLOCK_MASK;
-            // empty: the head is in the tail block and has caught up with
-            // the push index
-            if std::ptr::eq(block, tail_block) && id >= push_id {
-                return SmallVec::new();
-            }
-
-            let new_id = if !std::ptr::eq(block, tail_block) {
-                0
+            let new_id;
+            if has_next {
+                // The whole block is already pushed; claim the rest of it and
+                // switch the head to the next block without touching the tail.
+                new_id = 0;
             } else {
-                push_id
-            };
+                let push_index = self.tail.index.load(Ordering::Acquire);
+                let tail_block = self.tail.block.load(Ordering::Acquire);
+                let push_id = push_index & BLOCK_MASK;
+                // empty: the head is in the tail block and has caught up with
+                // the push index
+                if std::ptr::eq(block, tail_block) && id >= push_id {
+                    return SmallVec::new();
+                }
+                new_id = if !std::ptr::eq(block, tail_block) {
+                    0
+                } else {
+                    push_id
+                };
+            }
 
             let new_head = if new_id == 0 {
                 head.map_addr(|a| a | HEAD_SWITCH)
@@ -511,8 +582,21 @@ impl<T> Queue<T> {
                     let pop_index = block_start + id;
 
                     let end;
-                    if new_id == 0 {
-                        push_index = self.tail.index.load(Ordering::Acquire);
+                    if has_next {
+                        // Fully pushed: no rollback check, and copy the rest of
+                        // the block.
+                        let block_end = block_start + BLOCK_SIZE;
+                        end = block_end;
+                        let next = block.next.load(Ordering::Acquire);
+                        let tail_index = self.tail.index.load(Ordering::Acquire);
+                        let next_has_next =
+                            HEAD_HAS_NEXT != 0 && tail_index >= block_end + BLOCK_SIZE;
+                        self.head.start.store(block_end, Ordering::Release);
+                        self.head
+                            .ptr
+                            .store(pack_next(next, next_has_next), Ordering::Release);
+                    } else if new_id == 0 {
+                        let mut push_index = self.tail.index.load(Ordering::Acquire);
                         if pop_index >= push_index {
                             // If the slot is still unpushed, roll back and
                             // return empty; otherwise refresh and copy below.
@@ -522,15 +606,20 @@ impl<T> Queue<T> {
                             push_index = self.tail.index.load(Ordering::Acquire);
                         }
                         end = std::cmp::min(block_start + BLOCK_SIZE, push_index);
-                        let new_id = end & BLOCK_MASK;
-                        if new_id == 0 {
+                        let end_id = end & BLOCK_MASK;
+                        if end_id == 0 {
                             let next = block.next.load(Ordering::Acquire);
+                            let next_start = block_start + BLOCK_SIZE;
+                            // `push_index` was loaded after the CAS above, so
+                            // it is a fresh tail snapshot for the next flag.
+                            let next_has_next =
+                                HEAD_HAS_NEXT != 0 && push_index >= next_start + BLOCK_SIZE;
+                            self.head.start.store(next_start, Ordering::Release);
                             self.head
-                                .start
-                                .store(block_start + BLOCK_SIZE, Ordering::Release);
-                            self.head.ptr.store(next, Ordering::Release);
+                                .ptr
+                                .store(pack_next(next, next_has_next), Ordering::Release);
                         } else {
-                            let new_head = pack(block, new_id);
+                            let new_head = pack(block, end_id);
                             self.head.ptr.store(new_head, Ordering::Release);
                         }
                     } else {
@@ -541,8 +630,6 @@ impl<T> Queue<T> {
                         // and retry with fresh snapshots; if the producer
                         // caught up, copy the now-pushed range below.
                         if self.rollback_head(head, new_head, end) {
-                            push_index = self.tail.index.load(Ordering::Acquire);
-                            tail_block = self.tail.block.load(Ordering::Acquire);
                             continue 'outer;
                         }
                     }
@@ -558,8 +645,6 @@ impl<T> Queue<T> {
                 }
                 Err(i) => {
                     head = i;
-                    push_index = self.tail.index.load(Ordering::Acquire);
-                    tail_block = self.tail.block.load(Ordering::Acquire);
                 }
             }
         }

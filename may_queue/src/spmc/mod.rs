@@ -5,18 +5,19 @@
 //!
 //! * By default, all targets use the original packed-pointer head algorithm
 //!   (`legacy`), the fastest measured implementation. The head packs a block
-//!   pointer, slot id, and switch bit into one atomic word; a stalled consumer
-//!   can observe pointer ABA if a freed block address is reused at the same
-//!   slot id. Hardware behaves correctly because the packed word encodes the
-//!   full position, while strict provenance tools such as Miri may report the
-//!   recycled pointer, and stale `tail_block`/`push_index` snapshots can claim
-//!   not-yet-pushed slots. `len`/`is_empty` use a separate head block-start
-//!   atomic and never dereference a block loaded from the packed head.
+//!   pointer, slot id, switch bit, and (on 64-bit targets) a `has_next` hint
+//!   into one atomic word; a stalled consumer can observe pointer ABA if a
+//!   freed block address is reused at the same slot id. Hardware behaves
+//!   correctly because the packed word encodes the full position, while strict
+//!   provenance tools such as Miri may report the recycled pointer, and stale
+//!   `tail_block`/`push_index` snapshots can claim not-yet-pushed slots.
+//!   `len`/`is_empty` use a separate head block-start atomic and never
+//!   dereference a block loaded from the packed head.
 //! * With the `ring` feature, the ring-index plus block-hint algorithm
 //!   (`ring`) is used instead. It only needs `usize` atomics and avoids pointer
-//!   packing. Its index wraps every ~2^31 pushes on 32-bit; a thread stalled
-//!   across a full cycle could revisit a block pointer, the same theoretical
-//!   ABA window crossbeam accepts on its `usize` fallback.
+//!   packing. Its index wraps every ~2^30 pushes on 32-bit (~2^62 on 64-bit);
+//!   a thread stalled across a full cycle could revisit a block pointer, the
+//!   same theoretical ABA window crossbeam accepts on its `usize` fallback.
 
 #[cfg(not(feature = "ring"))]
 mod legacy;
@@ -334,6 +335,49 @@ mod tests {
         assert_eq!(got, (0..100).collect::<Vec<_>>());
         assert!(q.is_empty());
         assert_eq!(q.len(), 0);
+    }
+
+    #[test]
+    fn has_next_full_blocks() {
+        // Prefill enough blocks that crossing into a block can set the
+        // has_next hint, then leave the final block partial so the hint is
+        // also cleared at a later handoff.
+        let total = BLOCK_SIZE * 3 + 5;
+
+        let q = Queue::<usize>::new();
+        for i in 0..total {
+            // SAFETY: single-threaded test
+            unsafe { q.push(i) };
+        }
+        for i in 0..total {
+            assert_eq!(q.pop(), Some(i));
+        }
+        assert_eq!(q.pop(), None);
+
+        let q = Queue::<usize>::new();
+        for i in 0..total {
+            // SAFETY: single-threaded test
+            unsafe { q.push(i) };
+        }
+        let mut got = Vec::new();
+        loop {
+            let v = q.bulk_pop();
+            if v.is_empty() {
+                break;
+            }
+            got.extend(v);
+        }
+        assert_eq!(got, (0..total).collect::<Vec<_>>());
+
+        let (steal, local) = local::<usize>();
+        for i in 0..total {
+            local.push_back(i);
+        }
+        for i in 0..total {
+            assert_eq!(local.pop(), Some(i));
+        }
+        assert_eq!(local.pop(), None);
+        drop(steal);
     }
 
     #[test]
