@@ -21,6 +21,11 @@ pub const BLOCK_MASK: usize = BLOCK_SIZE - 1;
 /// Log2 of [`BLOCK_SIZE`].
 pub const BLOCK_SHIFT: usize = 5;
 
+/// Number of `spin_loop` iterations `pop`/`bulk_pop` wait for the head block's
+/// published count to cover the head slot before consulting the producer-hot
+/// tail index.
+const READY_SPINS: usize = 4;
+
 /// A slot in a block.
 struct Slot<T> {
     /// The value.
@@ -32,6 +37,9 @@ struct Slot<T> {
 /// the array could speed up list operations
 struct BlockNode<T> {
     data: [Slot<T>; BLOCK_SIZE],
+    /// Number of slots published in this block (`0..=BLOCK_SIZE`), used by
+    /// consumers to avoid reading the producer-hot tail index.
+    published: AtomicUsize,
     next: AtomicPtr<BlockNode<T>>,
 }
 
@@ -71,6 +79,25 @@ impl<T> BlockNode<T> {
             let data = self.data.get_unchecked(index & BLOCK_MASK);
             data.value.get().write(MaybeUninit::new(v));
         }
+    }
+
+    /// Number of slots already published in this block.
+    #[inline]
+    fn published(&self) -> usize {
+        self.published.load(Ordering::Acquire)
+    }
+
+    /// Publish slot `index` in this block.
+    #[inline]
+    fn mark_published(&self, index: usize) {
+        debug_assert!(index < BLOCK_SIZE);
+        self.published.store(index + 1, Ordering::Release);
+    }
+
+    /// Clear the published count before a reused block is linked again.
+    #[inline]
+    fn clear_published(&self) {
+        self.published.store(0, Ordering::Relaxed);
     }
 
     /// peek the indexed value
@@ -194,7 +221,7 @@ impl<T> Queue<T> {
         if !ptr::eq(first, last_head) {
             let next = unsafe { (*first).next.unsync_load() };
             self.first.store(next, Ordering::Relaxed);
-            // first.next.store(ptr::null_mut(), Ordering::Relaxed);
+            unsafe { (*first).clear_published() };
             return first;
         }
 
@@ -205,7 +232,7 @@ impl<T> Queue<T> {
         if !ptr::eq(first, last_head) {
             let next = unsafe { (*first).next.unsync_load() };
             self.first.store(next, Ordering::Relaxed);
-            // first.next.store(ptr::null_mut(), Ordering::Relaxed);
+            unsafe { (*first).clear_published() };
             first
         } else {
             BlockNode::new()
@@ -244,6 +271,9 @@ impl<T> Queue<T> {
 
         // commit the push, this also publishes the stored value
         self.tail.index.store(new_index, Ordering::Release);
+        // publish the slot availability after the tail index so the consumer
+        // never advances past the committed tail position
+        tail.mark_published(push_index & BLOCK_MASK);
     }
 
     /// Peek the head value.
@@ -267,22 +297,11 @@ impl<T> Queue<T> {
         Some(unsafe { head.peek(index) })
     }
 
-    /// pop from the queue, if it's empty return None
-    pub fn pop(&self) -> Option<T> {
-        let index = unsafe { self.head.index.unsync_load() };
-        let push_index = self.tail.index.load(Ordering::Acquire);
-        if index == push_index {
-            return None;
-        }
-
-        let head_ptr = unsafe { self.head.block.unsync_load() };
-        let head = unsafe { &*head_ptr };
-        // get the data
-        let v = head.get(index & BLOCK_MASK);
-
-        let new_index = index.wrapping_add(1);
-        // we need to free the old head if it get empty
+    /// Commit a popped range and advance/free the head block at a boundary.
+    #[inline]
+    fn commit_head(&self, new_index: usize, head_ptr: *mut BlockNode<T>) {
         if new_index & BLOCK_MASK == 0 {
+            let head = unsafe { &*head_ptr };
             let new_head = head.next.load(Ordering::Relaxed);
             // assert!(!new_head.is_null());
             #[cfg(not(feature = "inner_cache"))]
@@ -292,7 +311,47 @@ impl<T> Queue<T> {
 
         // commit the pop
         self.head.index.store(new_index, Ordering::Relaxed);
+    }
 
+    /// pop from the queue, if it's empty return None
+    pub fn pop(&self) -> Option<T> {
+        let index = unsafe { self.head.index.unsync_load() };
+        let head_ptr = self.head.block.load(Ordering::Acquire);
+        if !head_ptr.is_null() {
+            let head = unsafe { &*head_ptr };
+            let id = index & BLOCK_MASK;
+            if head.published() > id {
+                let v = head.get(id);
+                self.commit_head(index.wrapping_add(1), head_ptr);
+                return Some(v);
+            }
+            // Spin briefly on the slot before reading the producer-hot tail
+            // index so a just-published slot resolves without a cross-core
+            // tail cache-line transfer.
+            for _ in 0..READY_SPINS {
+                std::hint::spin_loop();
+                if head.published() > id {
+                    let v = head.get(id);
+                    self.commit_head(index.wrapping_add(1), head_ptr);
+                    return Some(v);
+                }
+            }
+        }
+
+        let push_index = self.tail.index.load(Ordering::Acquire);
+        if index == push_index {
+            return None;
+        }
+
+        let head_ptr = if head_ptr.is_null() {
+            self.head.block.load(Ordering::Acquire)
+        } else {
+            head_ptr
+        };
+        let head = unsafe { &*head_ptr };
+        // get the data
+        let v = head.get(index & BLOCK_MASK);
+        self.commit_head(index.wrapping_add(1), head_ptr);
         Some(v)
     }
 
@@ -323,32 +382,54 @@ impl<T> Queue<T> {
     /// `size_of::<T>() * BLOCK_SIZE` bytes of stack. Use [`Self::pop`] one
     /// item at a time when stack space is tight.
     pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
-        // self.bulk_pop_expect(0, vec)
         let index = unsafe { self.head.index.unsync_load() };
+        let head_ptr = self.head.block.load(Ordering::Acquire);
+        if !head_ptr.is_null() {
+            let head = unsafe { &*head_ptr };
+            let id = index & BLOCK_MASK;
+            let published = head.published();
+            if published > id {
+                return self.pop_bulk_head(index, head_ptr, published - id);
+            }
+            for _ in 0..READY_SPINS {
+                std::hint::spin_loop();
+                let published = head.published();
+                if published > id {
+                    return self.pop_bulk_head(index, head_ptr, published - id);
+                }
+            }
+        }
+
         let push_index = self.tail.index.load(Ordering::Acquire);
         if index == push_index {
             return SmallVec::new();
         }
 
-        let head_ptr = unsafe { self.head.block.unsync_load() };
+        let head_ptr = if head_ptr.is_null() {
+            self.head.block.load(Ordering::Acquire)
+        } else {
+            head_ptr
+        };
         let head = unsafe { &*head_ptr };
-
         // only pop within a block
         let (new_index, len) = bulk_range(index, push_index);
+        crate::delay_small_bulk_batch(len, BLOCK_SIZE);
         let value = head.copy_to_bulk(index, len);
+        self.commit_head(new_index, head_ptr);
+        value
+    }
 
-        // free the old block node
-        if new_index & BLOCK_MASK == 0 {
-            let new_head = head.next.load(Ordering::Relaxed);
-            // assert!(!new_head.is_null());
-            #[cfg(not(feature = "inner_cache"))]
-            let _unused_head = unsafe { Box::from_raw(head_ptr) };
-            self.head.block.store(new_head, Ordering::Release);
-        }
-
-        // commit the pop
-        self.head.index.store(new_index, Ordering::Relaxed);
-
+    #[inline]
+    fn pop_bulk_head(
+        &self,
+        index: usize,
+        head_ptr: *mut BlockNode<T>,
+        len: usize,
+    ) -> SmallVec<[T; BLOCK_SIZE]> {
+        let head = unsafe { &*head_ptr };
+        crate::delay_small_bulk_batch(len, BLOCK_SIZE);
+        let value = head.copy_to_bulk(index, len);
+        self.commit_head(index.wrapping_add(len), head_ptr);
         value
     }
 }

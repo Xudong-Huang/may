@@ -1,16 +1,13 @@
 # may_queue queue redesign handoff
 
 Date: 2026-12-26
-Branch: `master` (HEAD `668277f`, merged and pushed with the mpsc adaptive
-bulk delay)
-Latest queue library commit: `668277f`
+Branch: `master` (HEAD `bbee478`)
+Latest queue library commit: `9f49cd1`
 Latest queue test commit: `34014b3`
-Latest queue docs/changelog commit: `358d68c`
-Working tree (uncommitted): unify the adaptive delay helper/constant in
-`lib.rs` (`delay_small_bulk_batch(len, limit)`, `SMALL_BATCH_SPINS = 64`) used
-by mpmc/spmc/mpsc, move the mpsc `fast_bulk_pop` delay before its copy using
-a two-pass ready scan (`is_ready` + `get_ready`), and update the
-handoff/changelog notes; other source matches `668277f`.
+Latest queue docs/changelog commit: `9f49cd1`
+Working tree (uncommitted): `spsc` per-block published count with
+`READY_SPINS`/`HAS_NEXT`/small-batch bulk delay, plus the matching
+handoff/changelog notes; other source matches `bbee478`.
 
 ## 2026-12-25 master state
 
@@ -1192,6 +1189,43 @@ Investigation of the slow `bulk_1p1c_bench`/`bulk_4p4c_test` (~42/48 ms vs
   delay). `cargo test -p may_queue --lib mpsc` (20 pass) and `--features ring`
   (22 pass); full `cargo test -p may_queue` and `--all-features` pass
   (81/84 + 4 + 8).
+
+### `spsc` published count, `READY_SPINS`, and HAS_NEXT (working tree)
+
+- First tried per-slot ready tokens (`Slot { value, ready: AtomicUsize }`,
+  `ready_token = index << 1 | 1`) with `READY_SPINS = 4` in `pop`. This cut
+  `multi_1p1c_test` from 5.80 to ~2.31 ms, but doubled `Slot` size and
+  regressed `single_thread_test` (1.64 -> 2.13 ns) and
+  `bulk_pop_1p1c_bench` (21.79 -> ~27.4 ms). A dense value array plus a
+  separate `[AtomicU8; BLOCK_SIZE]` ready array was worse (`multi_1p1c`
+  8.6 ms). One ordering lesson: the ready flag must be published **after**
+  `tail.index`, otherwise the consumer can pop a just-published slot and
+  advance `head.index` to `tail + 1`, breaking the `index == push_index`
+  empty check in the fallback path.
+- Final best design: per-block `published: AtomicUsize` (`0..=BLOCK_SIZE`) on
+  `BlockNode`, no `Slot` size increase. Producer: writes value, links the next
+  block at a boundary, stores `tail.index = new_index` (Release), then stores
+  `block.published = local_id + 1` (Release); `inner_cache` clears `published`
+  before reusing a block. Consumer `pop`: checks `block.published() > id` to
+  read the head slot without touching the producer-hot `tail.index`; retries
+  `READY_SPINS = 4` times before the tail-index fallback. `bulk_pop`: if
+  `published > id`, takes `published - id` values without a tail-index load;
+  `published == BLOCK_SIZE` is effectively the HAS_NEXT full-block hint (take
+  the rest of the block and cross to the next block), and small batches use
+  the shared `crate::delay_small_bulk_batch(len, BLOCK_SIZE)`.
+- Official `cargo +nightly bench -p may_queue -- spsc::bench`:
+
+| Bench | Baseline (`bbee478`) | Published count + READY_SPINS + delay |
+|---|---:|---:|
+| `single_thread_test` | 1.64 ns | 1.88 ns (+15%) |
+| `multi_1p1c_test` | 5.80 ms | **2.08 ms (-64%)** |
+| `bulk_pop_1p1c_bench` | 21.79 ms | **2.01 ms (-91%)** |
+
+  Without the small-batch delay `bulk_pop_1p1c` was 2.06 ms (`multi_1p1c`
+  noisy ~2.11 ms); `READY_SPINS = 0` gave `multi_1p1c` ~2.16 ms and
+  `READY_SPINS = 8` ~2.08 ms, so 4 is kept. Tests: `cargo test -p may_queue`
+  (81+4+8), `--all-features` (84+4+8), `--no-default-features --lib spsc`
+  (13) pass; Miri `spsc::tests::split_send_not_sync` passes.
 
 ## Verification commands
 
