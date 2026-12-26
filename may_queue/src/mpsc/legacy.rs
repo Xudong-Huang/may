@@ -134,6 +134,19 @@ impl<T> BlockNode<T> {
         unsafe { data.value.get().read().assume_init() }
     }
 
+    /// Read the indexed value from a slot already observed ready.
+    ///
+    /// # Safety
+    ///
+    /// Caller must have observed the slot ready with Acquire ordering.
+    #[inline]
+    unsafe fn get_ready(&self, id: usize) -> T {
+        debug_assert!(id < BLOCK_SIZE);
+        let data = unsafe { self.data.get_unchecked(id) };
+        debug_assert!(data.ready.load(Ordering::Acquire) != 0);
+        unsafe { data.value.get().read().assume_init() }
+    }
+
     /// Peek the indexed value.
     ///
     /// # Safety
@@ -474,20 +487,22 @@ impl<T> Queue<T> {
         let block_end = (index + BLOCK_SIZE) & !BLOCK_MASK;
         let len = block_end - index;
 
-        let mut value = SmallVec::new();
         let start = index & BLOCK_MASK;
-        for i in start..start + len {
-            match head.try_get(i) {
-                Some(v) => value.push(v),
-                None => break,
-            }
+        let mut ready_end = start;
+        while ready_end < start + len && head.is_ready(ready_end) {
+            ready_end += 1;
+        }
+        let count = ready_end - start;
+        if count == 0 {
+            return SmallVec::new();
+        }
+        crate::delay_small_bulk_batch(count, BLOCK_SIZE);
+        let mut value = SmallVec::with_capacity(count);
+        for i in start..ready_end {
+            value.push(unsafe { head.get_ready(i) });
         }
 
-        if value.is_empty() {
-            return value;
-        }
-
-        let new_index = index + value.len();
+        let new_index = index + count;
         // Release pairs with `len`'s acquire load of the head index.
         self.head.index.store(new_index, Ordering::Release);
 
@@ -533,7 +548,6 @@ impl<T> Queue<T> {
         }
         let v = unsafe { self.fast_bulk_pop(pop_index, head_ptr) };
         if !v.is_empty() {
-            super::delay_small_bulk_batch(v.len());
             return v;
         }
 
@@ -545,7 +559,6 @@ impl<T> Queue<T> {
             if head.is_ready(id) {
                 let v = unsafe { self.fast_bulk_pop(pop_index, head_ptr) };
                 if !v.is_empty() {
-                    super::delay_small_bulk_batch(v.len());
                     return v;
                 }
             }
@@ -558,7 +571,7 @@ impl<T> Queue<T> {
 
         // only pop within a block
         let end = bulk_end(pop_index, push_index);
-        super::delay_small_bulk_batch(end - pop_index);
+        crate::delay_small_bulk_batch(end - pop_index, BLOCK_SIZE);
         let value = head.copy_to_bulk(pop_index, end);
 
         let new_index = end;

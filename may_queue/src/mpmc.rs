@@ -52,12 +52,6 @@ const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
 const BLOCK_MASK: usize = BLOCK_SIZE - 1;
 /// Log2 of [`BLOCK_SIZE`].
 const BLOCK_SHIFT: usize = 6;
-/// Batches smaller than this get a short helper delay before `bulk_pop`
-/// returns, giving producers time to fill the current cache line/block.
-const SMALL_BATCH_LIMIT: usize = BLOCK_SIZE;
-/// Number of `spin_loop` iterations to delay small `bulk_pop` batches.
-const SMALL_BATCH_SPINS: usize = 64;
-
 use crossbeam_utils::{Backoff, CachePadded};
 use smallvec::SmallVec;
 
@@ -602,15 +596,7 @@ impl<T> Queue<T> {
                             | if next_has_next { HEAD_HAS_NEXT } else { 0 };
                         self.head.index.store(next_head, Ordering::Release);
                     }
-                    if len < SMALL_BATCH_LIMIT {
-                        // A tight bulk consumer can otherwise keep the queue
-                        // at a few slots and bounce the current slot cache
-                        // line with producers on every item; a brief pause
-                        // lets producers build up a full line/block first.
-                        for _ in 0..SMALL_BATCH_SPINS {
-                            std::hint::spin_loop();
-                        }
-                    }
+                    crate::delay_small_bulk_batch(len, BLOCK_SIZE);
                     let value = block.copy_to_bulk(id, len);
                     if block.mark_slots_read(len) {
                         Self::free_block(head_block_ptr);

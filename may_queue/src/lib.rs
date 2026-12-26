@@ -24,6 +24,23 @@ pub mod spmc;
 /// An unbounded single-producer, single-consumer queue and channel.
 pub mod spsc;
 
+/// Number of `spin_loop` iterations used to pause small `bulk_pop` batches.
+///
+/// A tight bulk consumer can otherwise keep the queue at a few slots and
+/// bounce the current slot cache line with the producer on every item; a
+/// brief pause lets producers fill the line/block first.
+pub(crate) const SMALL_BATCH_SPINS: usize = 64;
+
+/// Apply the small-batch adaptive `bulk_pop` delay when `len < limit`.
+#[inline]
+pub(crate) fn delay_small_bulk_batch(len: usize, limit: usize) {
+    if len < limit {
+        for _ in 0..SMALL_BATCH_SPINS {
+            std::hint::spin_loop();
+        }
+    }
+}
+
 #[cfg(all(nightly, test))]
 mod test_queue {
     pub trait ScBlockPop<T> {

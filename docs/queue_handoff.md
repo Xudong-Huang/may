@@ -1,14 +1,16 @@
 # may_queue queue redesign handoff
 
 Date: 2026-12-26
-Branch: `master` (HEAD `358d68c`, merged and pushed with the spmc/mpmc
-`has_next`, adaptive bulk delay, and 64-spin tuning work)
-Latest queue library commit: `358d68c`
+Branch: `master` (HEAD `668277f`, merged and pushed with the mpsc adaptive
+bulk delay)
+Latest queue library commit: `668277f`
 Latest queue test commit: `34014b3`
 Latest queue docs/changelog commit: `358d68c`
-Working tree (uncommitted): `mpsc` small-batch `bulk_pop` adaptive delay
-(`mpsc/mod.rs`, `mpsc/legacy.rs`, `mpsc/ring.rs`) and the matching
-handoff/changelog notes; all other source matches `358d68c`.
+Working tree (uncommitted): unify the adaptive delay helper/constant in
+`lib.rs` (`delay_small_bulk_batch(len, limit)`, `SMALL_BATCH_SPINS = 64`) used
+by mpmc/spmc/mpsc, move the mpsc `fast_bulk_pop` delay before its copy using
+a two-pass ready scan (`is_ready` + `get_ready`), and update the
+handoff/changelog notes; other source matches `668277f`.
 
 ## 2026-12-25 master state
 
@@ -1133,8 +1135,10 @@ Investigation of the slow `bulk_1p1c_bench`/`bulk_4p4c_test` (~42/48 ms vs
   32); spmc legacy c2/c4 ~3.78/4.69 ms (vs 4.15/5.52 ms at 32), ring c2/c4
   ~4.15/4.98 ms (vs 4.35/5.14 ms). Cost: sparse single-item `bulk_pop`
   latency rises to ~1.1 us per call at 64 spins (vs ~0.55 us at 32, ~0.28 us
-  at 16; pause cost varies with SMT/background load). Constants remain local
-  and tunable.
+  at 16; pause cost varies with SMT/background load). The delay helper and
+  spin count now live in the crate root (`lib.rs`:
+  `SMALL_BATCH_SPINS = 64`, `delay_small_bulk_batch(len, limit)`), with
+  mpmc/spmc/mpsc passing `BLOCK_SIZE` as the limit; still local/tunable.
 - Pinned probe medians (6 alternating pairs, 1M items):
 
 | Shape | Legacy old | Legacy new | Ring old | Ring new |
@@ -1162,12 +1166,16 @@ Investigation of the slow `bulk_1p1c_bench`/`bulk_4p4c_test` (~42/48 ms vs
   better than mpmc (`fast_bulk_pop` scans ready slots and returns a prefix),
   but tight streaming still showed lockstep cache-line bouncing (stream
   `bulk_pop` 8.4-11.3 ms vs prefill 5.2-5.7 ms).
-- Added `SMALL_BATCH_LIMIT = BLOCK_SIZE`, `SMALL_BATCH_SPINS = 64`, and
-  `delay_small_bulk_batch(len)` in `mpsc/mod.rs`; both `mpsc/legacy.rs` and
-  `mpsc/ring.rs` call it on non-empty `bulk_pop` results. The
-  `fast_bulk_pop` prefix path delays after the prefix copy (the loop copies
-  incrementally before the total length is known); the tail-fallback path
-  delays before `copy_to_bulk` / `copy_to_bulk`-equivalent.
+- The delay helper and spin count are shared in the crate root
+  (`lib.rs`: `SMALL_BATCH_SPINS = 64`, `delay_small_bulk_batch(len, limit)`);
+  mpmc/spmc/mpsc all pass `BLOCK_SIZE` as the limit.
+- Both `mpsc/legacy.rs` and `mpsc/ring.rs` now delay before copying in both
+  paths: `fast_bulk_pop` first scans the contiguous ready prefix with
+  `BlockNode::is_ready`, delays on `count < BLOCK_SIZE`, then copies the
+  ready values with `BlockNode::get_ready` (an unsafe read valid because the
+  ready flag was observed with Acquire and producers never clear it); the
+  tail-fallback path delays before `copy_to_bulk`. This matches the
+  delay-before-copy placement in mpmc/spmc.
 - Probe medians (6 alternating pairs, 1M items, 1 producer + 1 consumer):
 
 | Shape | Legacy old | Legacy new | Ring old | Ring new |
@@ -1179,8 +1187,11 @@ Investigation of the slow `bulk_1p1c_bench`/`bulk_4p4c_test` (~42/48 ms vs
 | `sparse` (1 item/iter) | 25.8 ns | 1110 ns | 33.6 ns | 1137 ns |
 
   `stream_pop` results moved within noise (-5% legacy / +7% ring); pop code
-  is unchanged. `cargo test -p may_queue --lib mpsc` (20 pass) and
-  `--features ring` (22 pass).
+  is unchanged. After moving the delay before `fast_bulk_pop`'s copy,
+  `mpsc::test::bulk_pop_1p1c_bench` measured 5.94 ms (vs ~8.2 ms before the
+  delay). `cargo test -p may_queue --lib mpsc` (20 pass) and `--features ring`
+  (22 pass); full `cargo test -p may_queue` and `--all-features` pass
+  (81/84 + 4 + 8).
 
 ## Verification commands
 
