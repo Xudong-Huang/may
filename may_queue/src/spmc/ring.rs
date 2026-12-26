@@ -318,8 +318,7 @@ impl<T> Queue<T> {
                         };
                         let next_has_next = wrap_distance(new_index, next_tail) >= BLOCK_SIZE;
                         self.head.block.store(next, Ordering::Relaxed);
-                        let next_head = new_index
-                            | if next_has_next { HEAD_HAS_NEXT } else { 0 };
+                        let next_head = new_index | if next_has_next { HEAD_HAS_NEXT } else { 0 };
                         self.head.index.store(next_head, Ordering::Release);
                     }
                     let v = block.get(id);
