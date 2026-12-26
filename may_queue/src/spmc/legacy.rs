@@ -1,11 +1,12 @@
 //! Original packed-pointer spmc backend, used by default.
 //!
-//! The head is a single atomic word packing the block address in the upper
-//! bits, the slot id in the low [`BLOCK_SHIFT`](super::BLOCK_SHIFT) bits, and
-//! a switch lock in the bit just above the slot id; on 64-bit targets the next
-//! bit is a `HEAD_HAS_NEXT` hint (`BlockNode` is 256-byte aligned on 64-bit
-//! targets and 128-byte aligned on 32-bit targets so those bits are free). The
-//! switch lock is held while a consumer moves the head to the next block.
+//! The head is a single atomic word packing the block address, the slot id in
+//! the low [`BLOCK_SHIFT`](super::BLOCK_SHIFT) bits, and a switch lock in the
+//! bit just above the slot id (`BlockNode` is 128-byte aligned so those bits
+//! are free). On 64-bit targets the top bit (bit 63) is an additional
+//! `HEAD_HAS_NEXT` hint, since user-space pointers leave that bit free; on
+//! 32-bit targets the hint is disabled. The switch lock is held while a
+//! consumer moves the head to the next block.
 //!
 //! `HEAD_HAS_NEXT` marks a head block that is known to be completely pushed by
 //! the producer (the same hint `mpmc` uses). Consumers then skip the
@@ -43,28 +44,27 @@ use super::{BLOCK_MASK, BLOCK_SHIFT, BLOCK_SIZE};
 /// lock while the last-slot consumer installs the next block.
 const HEAD_SWITCH: usize = 1usize << BLOCK_SHIFT;
 
-/// Bit just above `HEAD_SWITCH` in the packed head, set when the current head
-/// block is known to be completely pushed by the producer (the `has_next`
-/// hint from `mpmc`).
+/// Top bit of the packed head, set when the current head block is known to be
+/// completely pushed by the producer (the `has_next` hint from `mpmc`).
 ///
 /// When set, `pop`/`local_pop`/`bulk_pop` can consume the remaining slots of
 /// the head block without loading the producer-hot tail index or running the
 /// rollback check. The flag travels in the packed head word so it is CASed
 /// together with the head position. It is only used on 64-bit targets, where
-/// blocks are 256-byte aligned so bit 7 is free; on 32-bit targets the flag is
+/// user-space addresses leave the top bit free; on 32-bit targets the flag is
 /// disabled and the original tail-snapshot path is always used.
 const HEAD_HAS_NEXT: usize = if usize::BITS >= 64 {
-    1usize << (BLOCK_SHIFT + 1)
+    1usize << (usize::BITS - 1)
 } else {
     0
 };
 
-// `BlockNode` must be aligned enough for the low slot-id bits, the switch bit
-// and the has-next hint to be free, and they must not overlap the slot id.
+// `BlockNode` must be aligned enough for the low slot-id bits and the switch
+// bit of a block pointer to be free, and the switch bit must not overlap the
+// slot id.
 const _: () = assert!(BLOCK_SIZE <= std::mem::align_of::<BlockNode<()>>());
 const _: () = assert!(HEAD_SWITCH > BLOCK_MASK);
 const _: () = assert!(HEAD_SWITCH < std::mem::align_of::<BlockNode<()>>());
-const _: () = assert!(HEAD_HAS_NEXT < std::mem::align_of::<BlockNode<()>>());
 
 /// A slot in a block.
 struct Slot<T> {
@@ -75,8 +75,7 @@ struct Slot<T> {
 /// a block node contains a bunch of items stored in a array
 /// this could make the malloc/free not that frequent, also
 /// the array could speed up list operations
-#[cfg_attr(target_pointer_width = "64", repr(align(256)))]
-#[cfg_attr(not(target_pointer_width = "64"), repr(align(128)))]
+#[repr(align(128))]
 struct BlockNode<T> {
     data: [Slot<T>; BLOCK_SIZE],
     used: AtomicUsize,

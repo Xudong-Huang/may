@@ -1,13 +1,13 @@
 # may_queue queue redesign handoff
 
-Date: 2026-12-25
-Branch: `master` (HEAD `336009d`, `may_queue_0.3.1-6-g336009d`)
-Latest queue library commit: `7d67f9b`
-Latest queue test commit: `336009d`
-Latest queue docs/changelog commit: `b6853b0`
-Working tree (uncommitted): `spmc` `has_next` optimization in `legacy` and
-`ring` backends plus the handoff/CHANGES/README notes below; `mpsc` is
-unchanged from HEAD.
+Date: 2026-12-26
+Branch: `master` (HEAD `34014b3`, includes the `spmc` `has_next` commit)
+Latest queue library commit: `34014b3`
+Latest queue test commit: `34014b3`
+Latest queue docs/changelog commit: `34014b3`
+Working tree (uncommitted): switch the `spmc` legacy `HEAD_HAS_NEXT` flag from
+bit 7 with 256-byte alignment to top-bit (bit 63) tagging with 128-byte
+alignment, matching the original block alignment; `mpsc` is unchanged.
 
 ## 2026-12-25 master state
 
@@ -563,8 +563,8 @@ benches. Backend selection is compile-time:
   0.2.0 packed-pointer head algorithm. `Head` = `CachePadded` with
   `ptr: AtomicPtr<BlockNode<T>>` packing `(block | id)`, a switch bit
   `HEAD_SWITCH = 1 << BLOCK_SHIFT` (bit 6, just above the 6-bit slot id), and
-  on 64-bit targets a `HEAD_HAS_NEXT` bit 7 (`BlockNode` is
-  `#[repr(align(256))]` on 64-bit, `#[repr(align(128))]` on 32-bit), plus
+  on 64-bit targets a top-bit `HEAD_HAS_NEXT` tag (`BlockNode` stays
+  `#[repr(align(128))]`), plus
   `start: AtomicUsize` tracking
   the head block's global start. `Tail` = `CachePadded` with `index` and
   producer-only `block`; `BlockNode` has `data: [Slot<T>; BLOCK_SIZE]`, `used:
@@ -608,8 +608,8 @@ Legacy `Queue` behavior on master:
   dereference a block loaded from the packed head. `head.start` is stored
   Release before the packed head store at a handoff, so readers only
   underestimate.
-- The packed head carries the `HEAD_HAS_NEXT` hint (bit 7 on 64-bit targets;
-  disabled on 32-bit): when the head block is known to be fully pushed, consumers
+- The packed head carries the `HEAD_HAS_NEXT` hint (top bit tagging on 64-bit
+  targets, 128-byte aligned blocks; disabled on 32-bit): when the head block is known to be fully pushed, consumers
   skip tail snapshot loads and rollback until the next block handoff; see
   "2026-12-25 spmc `has_next` optimization" below. `pop`/`local_pop`/`bulk_pop`
   are marked `#[inline]` in this backend.
@@ -879,9 +879,10 @@ legacy against origin/crossbeam before citing these ring rows. `mpsc`
    ~2^30 pushes (`spmc` ring and `mpmc`) on 32-bit; a thread stalled across a
    full cycle could hit stale-snapshot ABA (theoretical, accepted and
    documented). The default `legacy` backends use the switch bit at
-   `1 << BLOCK_SHIFT` (bit 6) and 128-byte block alignment on 32-bit (256-byte
-   for `spmc` on 64-bit, where bit 7 is `HEAD_HAS_NEXT`), so they build on
-   32-bit too, with the accepted provenance/pointer-ABA caveat. `mpmc`'s head
+   `1 << BLOCK_SHIFT` (bit 6) and 128-byte block alignment on all targets
+   (`spmc` uses the top pointer bit as `HEAD_HAS_NEXT` on 64-bit, disabled on
+   32-bit), so they build on 32-bit too, with the accepted provenance/pointer-ABA
+   caveat. `mpmc`'s head
    ring wraps at `HEAD_HAS_NEXT` (~2^30 on 32-bit) and its tail keeps the
    packed-pointer provenance caveat. If strict soundness is required, revisit
    64-bit `Index`/`AtomicIndex` (`AtomicU64` where available) or
@@ -974,13 +975,14 @@ loaded `tail.index` + `tail.block` (producer-hot line) and `rollback_head`
 loaded `tail.index` again; `bulk_pop` loaded the tail snapshots on every call;
 `used.fetch_sub` per pop adds block-level contention.
 
-Implemented the `has_next` hint in both `spmc` backends (working tree, not
-committed):
+Implemented the `has_next` hint in both `spmc` backends (committed in
+`34014b3`):
 
-- **`spmc/legacy.rs` (default)**: `HEAD_HAS_NEXT = 1 << (BLOCK_SHIFT + 1)` is
-  bit 7 of the packed head word on 64-bit targets (blocks are 256-byte aligned
-  there so bit 7 is free; on 32-bit the flag is 0 and blocks stay 128-byte
-  aligned, keeping the original tail-snapshot path). `pack_next`/`head_has_next`
+- **`spmc/legacy.rs` (default)**: `HEAD_HAS_NEXT = 1 << (BITS - 1)` is the top
+  bit (bit 63) of the packed head word on 64-bit targets, using the standard
+  top-bit pointer tagging convention (user-space addresses leave bit 63 free;
+  `BlockNode` stays 128-byte aligned); on 32-bit the flag is 0 and the original
+  tail-snapshot path is used. `pack_next`/`head_has_next`
   set/test the bit; `unpack` masks it. When a consumer crosses into the next
   block it computes `tail_index >= next_start + BLOCK_SIZE` from a fresh
   `tail.index` load and encodes that in the new head word. While the hint is
@@ -1029,8 +1031,9 @@ Correctness checks: `cargo test -p may_queue` (80+4+8 pass),
 `cargo test -p may_queue --all-features` (83+4+8 pass), and Miri
 `spmc::tests::queue_boundaries`, `spmc::tests::bulk_pop_boundaries`, and
 `spmc::ring::tests::index_wrap` pass. The legacy packed-pointer
-provenance/ABA caveat is unchanged; `HEAD_HAS_NEXT` uses the 64-bit alignment
-free bit 7, not a pointer bit, so it adds no new provenance issue. 32-bit
+provenance/ABA caveat is unchanged; `HEAD_HAS_NEXT` uses top-bit pointer
+tagging via `map_addr` (masked before any dereference, like the existing low
+slot/switch bits) and blocks remain 128-byte aligned. 32-bit
 targets compile with the hint disabled in legacy and enabled (bit below
 `HEAD_SWITCH`) in ring; no 32-bit target toolchain is installed on this
 machine to run that check locally.

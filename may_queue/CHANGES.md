@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Add a `HEAD_HAS_NEXT` hint to `spmc` (`legacy` packed head on 64-bit, `ring` head index word) so once a head block is known to be fully pushed by the producer, `pop`/`local_pop`/`bulk_pop` skip producer-hot tail snapshot loads and rollback checks until the head crosses into the next block; `legacy` blocks are 256-byte aligned on 64-bit so the hint bit is free, and `pop`/`local_pop`/`bulk_pop` are marked `#[inline]`
+- Add a `HEAD_HAS_NEXT` hint to `spmc` (`legacy` packed head top bit on 64-bit, `ring` head index word) so once a head block is known to be fully pushed by the producer, `pop`/`local_pop`/`bulk_pop` skip producer-hot tail snapshot loads and rollback checks until the head crosses into the next block; `legacy` `BlockNode` stays 128-byte aligned, and `pop`/`local_pop`/`bulk_pop` are marked `#[inline]`
 - Skip `spmc` `pop`'s rollback check when its tail snapshot already observed the claimed slot
 
 ## [0.3.1] - 2026-12-25
