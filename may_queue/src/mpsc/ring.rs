@@ -504,6 +504,7 @@ impl<T> Queue<T> {
         }
         let v = unsafe { self.fast_bulk_pop(pop_index, head_ptr) };
         if !v.is_empty() {
+            super::delay_small_bulk_batch(v.len());
             return v;
         }
 
@@ -515,6 +516,7 @@ impl<T> Queue<T> {
             if head.is_ready(id) {
                 let v = unsafe { self.fast_bulk_pop(pop_index, head_ptr) };
                 if !v.is_empty() {
+                    super::delay_small_bulk_batch(v.len());
                     return v;
                 }
             }
@@ -530,6 +532,7 @@ impl<T> Queue<T> {
         let start = pop_index & BLOCK_MASK;
         let len = cmp::min(available, BLOCK_SIZE - start);
         let end = (pop_index + len) & INDEX_MASK;
+        super::delay_small_bulk_batch(len);
         let value = head.copy_to_bulk(pop_index, len);
 
         let new_index = end;

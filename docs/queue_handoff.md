@@ -1,15 +1,14 @@
 # may_queue queue redesign handoff
 
 Date: 2026-12-26
-Branch: `master` (HEAD `7856d63`, merged and pushed with the spmc/mpmc
-`has_next` and adaptive bulk delay work)
-Latest queue library commit: `7856d63`
+Branch: `master` (HEAD `358d68c`, merged and pushed with the spmc/mpmc
+`has_next`, adaptive bulk delay, and 64-spin tuning work)
+Latest queue library commit: `358d68c`
 Latest queue test commit: `34014b3`
-Latest queue docs/changelog commit: updating `docs/queue_handoff.md` and
-`may_queue/CHANGES.md` in the working tree
-Working tree (uncommitted): handoff/changelog notes for the commits below,
-plus tuning `SMALL_BATCH_SPINS` from 32 to 64 in `mpmc.rs` and
-`spmc/mod.rs`; all other source matches `7856d63`.
+Latest queue docs/changelog commit: `358d68c`
+Working tree (uncommitted): `mpsc` small-batch `bulk_pop` adaptive delay
+(`mpsc/mod.rs`, `mpsc/legacy.rs`, `mpsc/ring.rs`) and the matching
+handoff/changelog notes; all other source matches `358d68c`.
 
 ## 2026-12-25 master state
 
@@ -875,7 +874,8 @@ legacy against origin/crossbeam before citing these ring rows. `mpsc`
    rounds of `legacy` vs crossbeam controls on Linux and Windows (especially
    Windows 1p1c) and record the numbers. The `ring` backend stays behind the
    `ring` feature; its measured rows remain in "mpsc performance". Keep `mpsc`
-   `BLOCK_SHIFT` at 6.
+   `BLOCK_SHIFT` at 6. Working tree also carries the small-batch
+   `bulk_pop` adaptive delay for both mpsc backends (see below).
 3. **spmc**: master now defaults to `legacy`, recovering the original public
    `pop` `1p2c` performance (see the 2026-12-21 spmc update table: Windows
    23.75 ms vs crossbeam 56.91 ms; WSL2 25.6-26.3 ms vs crossbeam 46.3-47.8
@@ -1155,6 +1155,32 @@ Investigation of the slow `bulk_1p1c_bench`/`bulk_4p4c_test` (~42/48 ms vs
   `stream_pop` c=2 spin from the extra per-call check. `bulk_pop` did not
   need it (it already crosses/recomputes at block boundaries when a block is
   full).
+
+### `mpsc` bulk adaptive delay (working tree)
+
+- mpsc has a single consumer and its streaming `bulk_pop` already batches
+  better than mpmc (`fast_bulk_pop` scans ready slots and returns a prefix),
+  but tight streaming still showed lockstep cache-line bouncing (stream
+  `bulk_pop` 8.4-11.3 ms vs prefill 5.2-5.7 ms).
+- Added `SMALL_BATCH_LIMIT = BLOCK_SIZE`, `SMALL_BATCH_SPINS = 64`, and
+  `delay_small_bulk_batch(len)` in `mpsc/mod.rs`; both `mpsc/legacy.rs` and
+  `mpsc/ring.rs` call it on non-empty `bulk_pop` results. The
+  `fast_bulk_pop` prefix path delays after the prefix copy (the loop copies
+  incrementally before the total length is known); the tail-fallback path
+  delays before `copy_to_bulk` / `copy_to_bulk`-equivalent.
+- Probe medians (6 alternating pairs, 1M items, 1 producer + 1 consumer):
+
+| Shape | Legacy old | Legacy new | Ring old | Ring new |
+|---|---:|---:|---:|---:|
+| `stream_bulk` 1p spin0 | 8.45 ms | **6.32 ms (-25%)** | 9.33 ms | **6.47 ms (-31%)** |
+| `stream_bulk` 1p spin16 | 8.59 ms | **6.28 ms (-27%)** | 9.27 ms | **6.38 ms (-31%)** |
+| `stream_bulk` 4p | 10.17 ms | **6.96 ms (-32%)** | 11.32 ms | **7.74 ms (-32%)** |
+| `prefill_bulk` | 5.65 ms | 5.48 ms (-3%) | 5.19 ms | 4.90 ms (-6%) |
+| `sparse` (1 item/iter) | 25.8 ns | 1110 ns | 33.6 ns | 1137 ns |
+
+  `stream_pop` results moved within noise (-5% legacy / +7% ring); pop code
+  is unchanged. `cargo test -p may_queue --lib mpsc` (20 pass) and
+  `--features ring` (22 pass).
 
 ## Verification commands
 

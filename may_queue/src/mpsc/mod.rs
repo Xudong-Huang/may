@@ -47,6 +47,21 @@ const BLOCK_SHIFT: usize = 6;
 /// line, forcing a cross-core transfer on every push; a short ready spin
 /// resolves the common case without touching the tail.
 const READY_SPINS: usize = 4;
+/// Batches smaller than this get a short helper delay before `bulk_pop`
+/// returns/copies them, giving producers time to fill the current line/block.
+const SMALL_BATCH_LIMIT: usize = BLOCK_SIZE;
+/// Number of `spin_loop` iterations to delay small `bulk_pop` batches.
+const SMALL_BATCH_SPINS: usize = 64;
+
+/// Apply the small-batch adaptive delay (temporary experiment).
+#[inline]
+fn delay_small_bulk_batch(len: usize) {
+    if len < SMALL_BATCH_LIMIT {
+        for _ in 0..SMALL_BATCH_SPINS {
+            std::hint::spin_loop();
+        }
+    }
+}
 
 /// The producing half of a split [`Queue`]. It is cloneable, `Send`, and
 /// `Sync` for `T: Send`, so multiple producers can share it and push safely.

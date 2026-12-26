@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Skip `spmc` `pop`'s rollback check when its tail snapshot already observed the claimed slot
 - Mark `mpmc` `pop`/`bulk_pop` `#[inline]`, and when an `mpmc` `pop` with the `HEAD_HAS_NEXT` hint clear already observes the tail in a later block, carry `HEAD_HAS_NEXT` in the new head CAS target for the remaining pops in the current head block
 - In `mpmc` `bulk_pop` and `spmc` `bulk_pop` (legacy and ring backends), pause small batches (`len < BLOCK_SIZE`) with 64 `spin_loop` iterations before copying so a tight consumer does not bounce the current slot cache line with the producer on every item; full-block batches and empty returns are not delayed (sparse single-item batches pay the brief pause)
+- Apply the same small-batch adaptive delay (`SMALL_BATCH_LIMIT = BLOCK_SIZE`, `SMALL_BATCH_SPINS = 64`) to `mpsc` `bulk_pop` in both `legacy` and `ring` backends (after the `fast_bulk_pop` ready-prefix return and before copying in the tail fallback), improving streaming `bulk_pop` throughput by ~25-32% at the same sparse-latency tradeoff
 
 ## [0.3.1] - 2026-12-25
 
