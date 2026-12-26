@@ -38,7 +38,7 @@ use std::panic::RefUnwindSafe;
 use std::ptr;
 use std::sync::atomic::Ordering;
 
-use super::{BLOCK_MASK, BLOCK_SHIFT, BLOCK_SIZE};
+use super::{BLOCK_MASK, BLOCK_SHIFT, BLOCK_SIZE, SMALL_BATCH_LIMIT, SMALL_BATCH_SPINS};
 
 /// Bit just above the slot id in the packed head, used as the block-switch
 /// lock while the last-slot consumer installs the next block.
@@ -633,6 +633,15 @@ impl<T> Queue<T> {
                         }
                     }
 
+                    if end - pop_index < SMALL_BATCH_LIMIT {
+                        // A tight bulk consumer can otherwise keep the queue
+                        // at a few slots and bounce the current slot cache
+                        // line with the producer on every item; a brief pause
+                        // lets the producer fill the line/block first.
+                        for _ in 0..SMALL_BATCH_SPINS {
+                            std::hint::spin_loop();
+                        }
+                    }
                     // get the data
                     let value = block.copy_to_bulk(pop_index, end);
 

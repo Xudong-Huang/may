@@ -17,7 +17,7 @@ use std::panic::RefUnwindSafe;
 use std::ptr;
 use std::sync::atomic::Ordering;
 
-use super::{BLOCK_MASK, BLOCK_SIZE};
+use super::{BLOCK_MASK, BLOCK_SIZE, SMALL_BATCH_LIMIT, SMALL_BATCH_SPINS};
 
 /// High bit of `Head::index` used while a consumer moves the head pointer to
 /// the next block. It prevents other consumers from reserving slots until the
@@ -396,6 +396,15 @@ impl<T> Queue<T> {
                         self.head.block.store(next, Ordering::Relaxed);
                         let next_head = end | if next_has_next { HEAD_HAS_NEXT } else { 0 };
                         self.head.index.store(next_head, Ordering::Release);
+                    }
+                    if len < SMALL_BATCH_LIMIT {
+                        // A tight bulk consumer can otherwise keep the queue
+                        // at a few slots and bounce the current slot cache
+                        // line with the producer on every item; a brief pause
+                        // lets the producer fill the line/block first.
+                        for _ in 0..SMALL_BATCH_SPINS {
+                            std::hint::spin_loop();
+                        }
                     }
                     let value = block.copy_to_bulk(index, len);
                     if block.mark_slots_read(len) {
