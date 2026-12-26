@@ -22,7 +22,7 @@ features = ["io_uring"]
 [dependencies]
 log = "0.4"
 smallvec = "1"
-generator = "0.8.17"
+generator = { git = "https://github.com/Xudong-Huang/generator-rs.git", rev = "5e6ed5c7997969cd7969abdb99dc5f5d36d2df0d" }
 may_queue = { version = "0.3.1", path = "may_queue" }
 parking_lot = "0.13"
 core_affinity = "0.8"
