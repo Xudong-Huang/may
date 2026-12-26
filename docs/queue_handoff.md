@@ -1227,6 +1227,36 @@ Investigation of the slow `bulk_1p1c_bench`/`bulk_4p4c_test` (~42/48 ms vs
   (81+4+8), `--all-features` (84+4+8), `--no-default-features --lib spsc`
   (13) pass; Miri `spsc::tests::split_send_not_sync` passes.
 
+### `may` bench regression fix: undelayed `bulk_pop` paths (2026-12-26)
+
+- `cargo +nightly bench --bench lib` on `may` regressed after `1410cf3` once the
+  queue work landed. Alternating medians of saved bench binaries showed two
+  unrelated causes:
+  - `yield_bench` (19.6 -> 31.8 ms) and `smoke_bench` (2.40 -> 3.62 ms): fat
+    LTO stopped inlining `generator`'s `GeneratorImpl::resume` in the worker
+    loop after `be3683f`/`9f49cd1` (it flipped back at `7856d63`). The
+    out-of-line `resume` symbol is present in every slow binary and absent in
+    every fast one. Fixed by `generator-rs` master `5e6ed5c` (force-inline the
+    resume hot path); `may` now pins that generator rev.
+  - `smoke_bench_1` (6.05 -> 7.32 ms) and `spawn_bench` (0.92 -> ~1.5-1.8 ms):
+    the new small-batch delay in `mpsc::bulk_pop` (`668277f`, adjusted in
+    `9f49cd1`) pauses every small batch drained by `Scheduler::collect_global`,
+    and the `spmc::bulk_pop` delay (`7856d63`, raised to 64 spins in `358d68c`)
+    pauses `Steal::steal_into` batches. Each small batch paid 64 `spin_loop`
+    (`pause`) iterations on the scheduler path.
+- Fix: keep the delayed `bulk_pop` for tight streaming bulk consumers, but add
+  undelayed paths for scheduler-style callers:
+  - `mpsc::Queue::bulk_pop_no_delay` in both backends, using a const-generic
+    `DELAY` on `bulk_pop_inner`/`fast_bulk_pop`; `Scheduler::collect_global`
+    and the selector `free_ev` drain call it.
+  - `spmc::Steal::steal_into` calls the crate-private undelayed
+    `bulk_pop_no_delay` (`spmc` legacy/ring `bulk_pop_inner::<false>`); the
+    public `Queue::bulk_pop` / `Receiver::bulk_pop` stay delayed.
+- Verification: `cargo test -p may_queue` (default/ring/all-features) and
+  `may` `cargo test --lib` pass; alternating medians with the fixed tree are
+  `yield_bench` 20.3 ms, `smoke_bench` 2.45 ms, `smoke_bench_1` 6.02 ms,
+  `spawn_bench` 0.92 ms (matching `1410cf3`: 19.6 / 2.40 / 6.05 / 0.92 ms).
+
 ## Verification commands
 
 ```powershell

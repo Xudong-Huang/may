@@ -265,6 +265,9 @@ impl<T> Steal<T> {
     /// newest task within that stolen batch, or `None` if the queue is empty.
     /// The remaining tasks are pushed into `dst` in FIFO order.
     ///
+    /// This uses the undelayed batch pop path, since a thief usually takes a
+    /// small batch and should not pause before running the stolen task.
+    ///
     /// If `self` and `dst` refer to the same queue, this is a no-op returning
     /// `None`.
     ///
@@ -275,7 +278,7 @@ impl<T> Steal<T> {
         if Arc::ptr_eq(&self.0, &dst.0) {
             return None;
         }
-        let mut v = self.0.bulk_pop();
+        let mut v = self.0.bulk_pop_no_delay();
         let ret = v.pop();
         for t in v {
             dst.push_back(t);

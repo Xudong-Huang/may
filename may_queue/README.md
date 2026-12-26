@@ -28,6 +28,14 @@ allocation if never pushed to. `bulk_pop` returns a `SmallVec<[T; BLOCK_SIZE]>`
 holding up to one block's worth of values inline, so calling it with a large
 `T` on a small stack can use significant stack space.
 
+`bulk_pop` briefly pauses before copying a small non-empty partial batch
+(`len < BLOCK_SIZE`) to avoid bouncing the current slot cache line with a tight
+producer; empty returns and full-block batches are not delayed, and the delay
+is shared by all block queues. `mpsc::Queue::bulk_pop_no_delay` exposes the
+same batch pop without that pause for latency-sensitive callers (for example a
+scheduler draining small batches of tasks); `spmc::Steal::steal_into` uses the
+undelayed path internally.
+
 ## Quick start
 
 ### MPSC channel
@@ -105,7 +113,9 @@ assert_eq!(dst.pop(), Some(2));
 ```
 
 `Local` is `!Sync` and is owned by one thread at a time; `Steal` can be shared
-and used to steal tasks into another `Local`.
+and used to steal tasks into another `Local`. `steal_into` uses the undelayed
+batch pop path, since a thief usually steals a small batch and should not pause
+before running the stolen task.
 
 ## Safety
 
@@ -115,8 +125,8 @@ operations as `unsafe fn` or keep the queue `!Sync`:
 
 - `spmc::Queue::push` is `unsafe` (single producer); use `Sender::push` or
   `Local::push_back`.
-- `mpsc::Queue::pop`/`bulk_pop`/`peek` are `unsafe` (single consumer); use the
-  `Receiver` methods.
+- `mpsc::Queue::pop`/`bulk_pop`/`bulk_pop_no_delay`/`peek` are `unsafe`
+  (single consumer); use the `Receiver` methods.
 - `spsc::Queue` is `!Sync` and has no split handles of its own; use
   `spsc::channel()`/`Queue::split()`.
 

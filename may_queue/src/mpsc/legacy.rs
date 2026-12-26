@@ -477,7 +477,7 @@ impl<T> Queue<T> {
     /// The caller must ensure single-consumer access and pass the current head
     /// block for `index`.
     #[inline]
-    unsafe fn fast_bulk_pop(
+    unsafe fn fast_bulk_pop<const DELAY: bool>(
         &self,
         index: usize,
         head_ptr: *mut BlockNode<T>,
@@ -496,7 +496,9 @@ impl<T> Queue<T> {
         if count == 0 {
             return SmallVec::new();
         }
-        crate::delay_small_bulk_batch(count, BLOCK_SIZE);
+        if DELAY {
+            crate::delay_small_bulk_batch(count, BLOCK_SIZE);
+        }
         let mut value = SmallVec::with_capacity(count);
         for i in start..ready_end {
             value.push(unsafe { head.get_ready(i) });
@@ -525,12 +527,35 @@ impl<T> Queue<T> {
     /// If the head slot has not been published yet, this may spin until the
     /// producer(s) that reserved the current block's slots publish them.
     ///
+    /// Small partial batches are briefly paused before copying to avoid
+    /// bouncing the producer's slot cache line; use
+    /// [`Self::bulk_pop_no_delay`] to skip that pause.
+    ///
     /// # Safety
     ///
     /// Only one thread may consume items from the queue at a time (this
     /// includes `pop` and `bulk_pop`). The head position is updated with
     /// unsynchronized loads and stores.
     pub unsafe fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+        unsafe { self.bulk_pop_inner::<true>() }
+    }
+
+    /// Like [`Self::bulk_pop`], but skips the small-batch adaptive delay.
+    ///
+    /// Use this from latency-sensitive consumers that drain many small
+    /// batches, such as a scheduler moving newly spawned coroutines from a
+    /// global queue to a local run queue. The delay in [`Self::bulk_pop`] is
+    /// meant for tight streaming producers/consumers and would otherwise add
+    /// a spin pause to every small batch.
+    ///
+    /// # Safety
+    ///
+    /// Same requirements as [`Self::bulk_pop`].
+    pub unsafe fn bulk_pop_no_delay(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+        unsafe { self.bulk_pop_inner::<false>() }
+    }
+
+    unsafe fn bulk_pop_inner<const DELAY: bool>(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         let pop_index = unsafe { self.head.index.unsync_load() };
         let mut head_ptr = unsafe { self.head.block.unsync_load() };
         if head_ptr.is_null() {
@@ -546,7 +571,7 @@ impl<T> Queue<T> {
                 std::hint::spin_loop();
             }
         }
-        let v = unsafe { self.fast_bulk_pop(pop_index, head_ptr) };
+        let v = unsafe { self.fast_bulk_pop::<DELAY>(pop_index, head_ptr) };
         if !v.is_empty() {
             return v;
         }
@@ -557,7 +582,7 @@ impl<T> Queue<T> {
         for _ in 0..READY_SPINS {
             std::hint::spin_loop();
             if head.is_ready(id) {
-                let v = unsafe { self.fast_bulk_pop(pop_index, head_ptr) };
+                let v = unsafe { self.fast_bulk_pop::<DELAY>(pop_index, head_ptr) };
                 if !v.is_empty() {
                     return v;
                 }
@@ -571,7 +596,9 @@ impl<T> Queue<T> {
 
         // only pop within a block
         let end = bulk_end(pop_index, push_index);
-        crate::delay_small_bulk_batch(end - pop_index, BLOCK_SIZE);
+        if DELAY {
+            crate::delay_small_bulk_batch(end - pop_index, BLOCK_SIZE);
+        }
         let value = head.copy_to_bulk(pop_index, end);
 
         let new_index = end;

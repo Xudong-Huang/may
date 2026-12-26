@@ -514,11 +514,30 @@ impl<T> Queue<T> {
     /// Pop a batch of elements from the queue, or return an empty vec if the
     /// queue is empty. The batch never crosses a block boundary.
     ///
+    /// Small partial batches are briefly paused before copying to avoid
+    /// bouncing the producer's slot cache line; work stealing uses an
+    /// undelayed batch pop internally.
+    ///
     /// The returned `SmallVec` stores up to `BLOCK_SIZE` values inline, so
     /// calling this with a large `T` on a small stack can use
     /// `size_of::<T>() * BLOCK_SIZE` bytes of stack.
     #[inline]
     pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+        self.bulk_pop_inner::<true>()
+    }
+
+    /// Like [`Self::bulk_pop`], but skips the small-batch adaptive delay.
+    ///
+    /// Used by [`Steal::steal_into`](super::Steal::steal_into): work stealing
+    /// usually takes a small batch, and delaying there makes the thief wait
+    /// before it can run the stolen task.
+    #[inline]
+    pub(super) fn bulk_pop_no_delay(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+        self.bulk_pop_inner::<false>()
+    }
+
+    #[inline]
+    fn bulk_pop_inner<const DELAY: bool>(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         let mut head = self.head.ptr.load(Ordering::Acquire);
 
         'outer: loop {
@@ -633,7 +652,9 @@ impl<T> Queue<T> {
                         }
                     }
 
-                    crate::delay_small_bulk_batch(end - pop_index, BLOCK_SIZE);
+                    if DELAY {
+                        crate::delay_small_bulk_batch(end - pop_index, BLOCK_SIZE);
+                    }
                     // get the data
                     let value = block.copy_to_bulk(pop_index, end);
 
