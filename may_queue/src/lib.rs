@@ -29,10 +29,12 @@ pub mod spsc;
 /// A tight bulk consumer can otherwise keep the queue at a few slots and
 /// bounce the current slot cache line with the producer on every item; a
 /// brief pause lets producers fill the line/block first.
+#[cfg(feature = "adaptive_bulk_delay")]
 pub(crate) const SMALL_BATCH_SPINS: usize = 64;
 
 /// Number of small `bulk_pop` batches that reuse a detected concurrent-producer
 /// pause before `progressed()` is polled again.
+#[cfg(feature = "adaptive_bulk_delay")]
 pub(crate) const SMALL_BATCH_DELAY_REARM: usize = 16;
 
 /// Apply the small-batch `bulk_pop` pause to `delay` (a per-queue hint) when
@@ -44,6 +46,7 @@ pub(crate) const SMALL_BATCH_DELAY_REARM: usize = 16;
 /// `progressed()` decides whether the producer is advancing now and re-arms
 /// the hint. Sparse/latency-sensitive consumers whose producer is not moving
 /// leave the hint at 0 and skip the 64-spin pause.
+#[cfg(feature = "adaptive_bulk_delay")]
 #[inline]
 pub(crate) fn delay_small_bulk_batch(
     len: usize,
@@ -67,6 +70,19 @@ pub(crate) fn delay_small_bulk_batch(
     for _ in 0..SMALL_BATCH_SPINS {
         std::hint::spin_loop();
     }
+}
+
+/// No-op version of [`delay_small_bulk_batch`] when `adaptive_bulk_delay` is
+/// disabled: small `bulk_pop` batches are neither paused nor checked for
+/// producer progress.
+#[cfg(not(feature = "adaptive_bulk_delay"))]
+#[inline(always)]
+pub(crate) fn delay_small_bulk_batch(
+    _len: usize,
+    _limit: usize,
+    _delay: &atomic::AtomicUsize,
+    _progressed: impl FnOnce() -> bool,
+) {
 }
 
 #[cfg(all(nightly, test))]

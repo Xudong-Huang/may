@@ -23,10 +23,14 @@ crossbeam-queue = "0.3"
 rustversion = "1.0"
 
 [features]
-default = ["inner_cache"]
+default = ["inner_cache", "adaptive_bulk_delay"]
 # Cache producer-side block pointers in `spsc` queues to avoid reloading them
 # on every push.
 inner_cache = []
+# Progress-adaptive small-batch pause in `bulk_pop` to avoid bouncing slot
+# cache lines with a streaming producer. Disabling it removes the pause and
+# its producer-progress checks.
+adaptive_bulk_delay = []
 # Use the ring-index plus block-hint `mpsc`/`spmc` backends instead of
 # the default packed-pointer `legacy` backends.
 ring = []

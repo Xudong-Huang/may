@@ -1,16 +1,17 @@
 # may_queue queue redesign handoff
 
 Date: 2026-12-28
-Branch: `master` (HEAD `d038ab0`)
+Branch: `master` (HEAD `816312d`)
 Latest queue library commit: `d038ab0` (adaptive progress-gated small-batch
 `bulk_pop` delay)
+Latest queue benchmark/example commit: `816312d` (`spsc` bench `Backoff`
+reset and `mpmc_stress` consumer backoff fix)
 Latest queue test commit: `ededa62`
 Latest queue docs/changelog commit: `16a6c09`
-Working tree (uncommitted): `spsc` `multi_1p1c_test` benchmark `Backoff`
-reset fix, `mpmc_stress` consumer backoff fix, `may_queue/CHANGES.md`
-`[Unreleased]` notes, and this handoff section (see "2026-12-28 spsc 1p1c
-benchmark placement and Backoff fix" below); other source matches
-`d038ab0`.
+Working tree (uncommitted): `adaptive_bulk_delay` feature gate for the
+adaptive small-batch `bulk_pop` delay (`may_queue/Cargo.toml`,
+`may_queue/src/lib.rs`, `may_queue/README.md`), `may_queue/CHANGES.md`
+`[Unreleased]` note, and this handoff update; other source matches `816312d`.
 
 ## 2026-12-25 master state
 
@@ -1346,6 +1347,16 @@ queues (committed in `d038ab0`):
   may_queue --all-targets --all-features`, and `RUSTDOCFLAGS = "-D warnings"
   cargo doc -p may_queue --no-deps` pass. `may_queue/CHANGES.md` `[Unreleased]`
   and this handoff section are the doc updates.
+- Feature gate (uncommitted working tree): the adaptive delay is behind the
+  default-enabled `adaptive_bulk_delay` feature (`default = ["inner_cache",
+  "adaptive_bulk_delay"]`). When disabled, `delay_small_bulk_batch` compiles
+  to an `#[inline(always)]` no-op so `bulk_pop` skips the pause and never
+  invokes the producer-progress closures; the per-queue `delay` hint fields
+  stay in the (padded) head positions unused. Verified `cargo test -p
+  may_queue` (86+4+8), `--no-default-features` (disables both `inner_cache`
+  and `adaptive_bulk_delay`), `--no-default-features --features inner_cache`,
+  `--features ring` (89+4+8), `--all-features` (89+4+8), and nightly
+  `--lib spsc` with the feature on and off.
 
 ## 2026-12-28 spsc 1p1c benchmark placement and `Backoff` fix
 

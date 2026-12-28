@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add the default-enabled `adaptive_bulk_delay` feature gating the progress-adaptive small-batch `bulk_pop` delay across `spsc`, `mpsc`/`spmc` (`legacy`/`ring`), and `mpmc`; disabling it compiles the delay helper into a no-op so `bulk_pop` skips the pause and its producer-progress checks
+
 ### Changed
 
 - Add a `HEAD_HAS_NEXT` hint to `spmc` (`legacy` packed head top bit on 64-bit, `ring` head index word) so once a head block is known to be fully pushed by the producer, `pop`/`local_pop`/`bulk_pop` skip producer-hot tail snapshot loads and rollback checks until the head crosses into the next block; `legacy` `BlockNode` stays 128-byte aligned, and `pop`/`local_pop`/`bulk_pop` are marked `#[inline]`

@@ -141,6 +141,8 @@ documentation for the exact contracts.
 
 - `inner_cache` (default): cache producer-side block pointers in `spsc` queues
   to avoid reloading them on every push.
+- `adaptive_bulk_delay` (default): progress-adaptive small-batch pause in
+  `bulk_pop` to avoid bouncing slot cache lines with a streaming producer.
 - `ring`: use the ring-index plus block-hint `mpsc`/`spmc` backends
   instead of the default packed-pointer `legacy` backends.
 
