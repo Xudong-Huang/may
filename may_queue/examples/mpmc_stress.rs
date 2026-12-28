@@ -542,6 +542,7 @@ fn consumer_worker(shared: Arc<Shared>, idx: usize, consumer: usize, seed: u64) 
     let mut popped_sums = vec![0u64; shared.producers];
     let mut stored_ops = 0u64;
     let mut empty_streak = 0usize;
+    let mut done_empty_streak = 0usize;
 
     loop {
         if shared.stopping() {
@@ -553,15 +554,17 @@ fn consumer_worker(shared: Arc<Shared>, idx: usize, consumer: usize, seed: u64) 
             let batch = queue.bulk_pop();
             if batch.is_empty() {
                 if shared.producers_done.load(Ordering::Relaxed) {
-                    empty_streak += 1;
-                    if empty_streak >= 4 {
+                    done_empty_streak += 1;
+                    if done_empty_streak >= 4 {
                         break;
                     }
                 }
                 wait_backoff(empty_streak);
+                empty_streak = empty_streak.saturating_add(1);
                 continue;
             }
             empty_streak = 0;
+            done_empty_streak = 0;
             bulk_ops += 1;
             ops += 1;
             let mut last_p = OP_NONE;
@@ -585,6 +588,7 @@ fn consumer_worker(shared: Arc<Shared>, idx: usize, consumer: usize, seed: u64) 
             match queue.pop() {
                 Some(item) => {
                     empty_streak = 0;
+                    done_empty_streak = 0;
                     validate_item(&item, shared.producers, queue);
                     let p = item.producer as usize;
                     popped_counts[p] += 1;
@@ -598,12 +602,13 @@ fn consumer_worker(shared: Arc<Shared>, idx: usize, consumer: usize, seed: u64) 
                 }
                 None => {
                     if shared.producers_done.load(Ordering::Relaxed) {
-                        empty_streak += 1;
-                        if empty_streak >= 4 {
+                        done_empty_streak += 1;
+                        if done_empty_streak >= 4 {
                             break;
                         }
                     }
                     wait_backoff(empty_streak);
+                    empty_streak = empty_streak.saturating_add(1);
                     continue;
                 }
             }

@@ -928,7 +928,10 @@ mod bench {
             for i in 0..total_work {
                 let v = loop {
                     match rx.pop() {
-                        Some(v) => break v,
+                        Some(v) => {
+                            backoff.reset();
+                            break v;
+                        }
                         None => backoff.snooze(),
                     }
                 };

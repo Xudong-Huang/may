@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add a per-block `published` count to `spsc` so `pop`/`bulk_pop` read the head block's published slot count instead of the producer-hot tail index; `READY_SPINS = 4` retries a just-published slot before the tail fallback, `published == BLOCK_SIZE` acts as a full-block (`HAS_NEXT`) hint for `bulk_pop`, and small bulk batches use the shared adaptive delay. Producer stores `tail.index` before `published` so the consumer cannot advance past the committed tail, and `inner_cache` clears the count before reusing a block
 - Add `mpsc::Queue::bulk_pop_no_delay` (both backends) and use it from the scheduler's global-queue drain and `free_ev` cleanup; `spmc::Steal::steal_into` now uses the undelayed `bulk_pop` path too. The small-batch adaptive delay is intended for tight streaming bulk consumers and otherwise penalises latency-sensitive small-batch drains and work stealing
 
+### Fixed
+
+- Reset the `Backoff` after each successful pop in the `spsc` `multi_1p1c_test` benchmark so empty-poll bursts do not leave it calling `yield_now()` on every miss (matching the fresh backoff per pop used by the other queue benchmarks)
+- Fix the `mpmc_stress` example's consumer empty-poll backoff: advance `empty_streak` on every empty poll so the spin-then-sleep ladder actually sleeps after `SPIN_LIMIT` spins, and use a separate streak for the 4-empty shutdown check after producers finish
+
 ## [0.3.1] - 2026-12-25
 
 Performance, `const` initialization, and robustness release. Adds `mpmc`, makes

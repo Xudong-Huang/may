@@ -1,14 +1,16 @@
 # may_queue queue redesign handoff
 
 Date: 2026-12-28
-Branch: `master` (HEAD `52ef96d`)
-Latest queue library commit: `52ef96d` (clippy fixes after `efb6f10` spsc published count)
+Branch: `master` (HEAD `d038ab0`)
+Latest queue library commit: `d038ab0` (adaptive progress-gated small-batch
+`bulk_pop` delay)
 Latest queue test commit: `ededa62`
 Latest queue docs/changelog commit: `16a6c09`
-Working tree (uncommitted): adaptive progress-gated small-batch `bulk_pop`
-delay across `spsc`/`mpsc`/`spmc`/`mpmc` (see "2026-12-28 adaptive
-small-batch bulk_pop delay" below) and the matching `may_queue/CHANGES.md`
-update; other source matches `52ef96d`.
+Working tree (uncommitted): `spsc` `multi_1p1c_test` benchmark `Backoff`
+reset fix, `mpmc_stress` consumer backoff fix, `may_queue/CHANGES.md`
+`[Unreleased]` notes, and this handoff section (see "2026-12-28 spsc 1p1c
+benchmark placement and Backoff fix" below); other source matches
+`d038ab0`.
 
 ## 2026-12-25 master state
 
@@ -1285,7 +1287,7 @@ Investigation of the slow `bulk_1p1c_bench`/`bulk_4p4c_test` (~42/48 ms vs
 
 The unconditional 64-spin small-batch delay added a large latency to sparse
 `bulk_pop` calls (one item per call). It is now progress-gated in all four
-queues (uncommitted working tree; see header):
+queues (committed in `d038ab0`):
 
 - Shared helper in `lib.rs`: `delay_small_bulk_batch(len, limit, delay_hint,
   progressed)` takes a per-queue `AtomicUsize` hint stored in the head cache
@@ -1344,6 +1346,60 @@ queues (uncommitted working tree; see header):
   may_queue --all-targets --all-features`, and `RUSTDOCFLAGS = "-D warnings"
   cargo doc -p may_queue --no-deps` pass. `may_queue/CHANGES.md` `[Unreleased]`
   and this handoff section are the doc updates.
+
+## 2026-12-28 spsc 1p1c benchmark placement and `Backoff` fix
+
+Investigating why `spsc::bench::multi_1p1c_test` looks slower on WSL2 than on
+the native Windows host showed the gap is thread placement (shared-core vs
+separate-core cache-line transfer), not queue code, and uncovered a
+benchmark-only `Backoff` reuse bug:
+
+- Measurements (1M items, default features): Windows i7-12700H (6 P-cores with
+  SMT + 8 E-cores), WSL2 on the same host, and the native Linux i7-12700K host
+  (8 P-cores with SMT + 4 E-cores, Linux 5.15.0-139-generic, 20 logical CPUs):
+
+| Case | Windows | WSL2 | Linux host |
+|---|---:|---:|---:|
+| `multi_1p1c_test` unpinned | 4.65-5.04 ms | 6.13-6.75 ms | 9.57-13.44 ms |
+| `bulk_pop_1p1c_bench` unpinned | 2.37 ms | 2.08 ms | 3.99-4.48 ms |
+| `single_thread_test` | 1.54 ns | 1.39 ns | 1.23-1.26 ns |
+| `multi_1p1c_test` pinned SMT siblings | 1.5-2.2 ms (probe), 2.58-2.78 ms (bench) | 7.7-7.9 ms (guest `0,1`) | 1.55-1.58 ms |
+| `multi_1p1c_test` pinned E-core pair | 2.5-4.2 ms (`12,13`) | — | 2.28 ms (`16,17`) |
+| `multi_1p1c_test` pinned different P cores | 4.5-16 ms (median ~10) | ~6.4-7.9 ms (any 2 vCPUs) | 9.7-15.8 ms |
+| `multi_1p1c_test` pinned one CPU | 4.6-5.0 ms | 4.0 ms | 11.8 ms |
+| `bulk_pop_1p1c_bench` pinned siblings | — | — | 1.18 ms |
+
+- Cause: the per-item cross-thread `published`/data cache-line traffic is
+  ~5-10x cheaper when both threads share L1/L2 (SMT siblings on a P-core, or
+  two E-cores sharing the cluster L2) than when they run on separate cores.
+  Windows 11's scheduler (Thread Director / hybrid aware, active migration)
+  averages ~4.7 ms unpinned; Linux 5.15 spreads the two runnable threads onto
+  different P-cores (probe: consumer CPU 0/8, producer 2/3/6/12) so it is the
+  slowest unpinned. WSL2 sees a synthetic 10-core x 2-thread topology that
+  does not reflect the host's 6 P-core + 8 E-core layout, and guest affinity
+  cannot create host SMT sharing (`taskset -c 0,1` is no faster than other
+  2-vCPU masks). Pinned to SMT siblings the Linux host matches Windows
+  (1.55 ms; `single_thread_test` 1.26 vs 1.54 ns), so the queue
+  implementation is not slower.
+- Benchmark bug fixed: `multi_1p1c_test` created one `Backoff` before the 1M
+  loop and never called `reset()` on success, so after 6 empty polls every
+  `None` called `yield_now()`/`sched_yield()`; when both threads time-slice
+  on one CPU the Linux host paid ~58k yields per iteration (~3 ms snooze time
+  and ~11.8 ms total vs 4.0 ms on WSL). The benchmark now calls
+  `backoff.reset()` after each successful pop, matching the fresh
+  backoff-per-pop behavior of the other queues' `block_pop` helpers.
+- Recommendation: treat unpinned 1p1c numbers as scheduler-placement
+  measurements; for apples-to-apples comparisons pin both threads to SMT
+  siblings (`taskset -c 0,1` on Linux, process affinity mask `0x3` on Windows)
+  or compare single-thread/bulk paths.
+- Benchmark/example backoff audit: all other queue benches pop via
+  `ScBlockPop::block_pop()`, which creates a fresh `Backoff` per call (no
+  persistent state), the bulk benches do not use `Backoff`, and the root `may`
+  benches do not use `Backoff`. A separate `mpmc_stress` example bug was fixed
+  too: the consumer's `empty_streak` only advanced after `producers_done`, so
+  `wait_backoff` never reached `SPIN_LIMIT` and never slept during normal
+  operation; it now advances on every empty poll, with a separate
+  `done_empty_streak` for the 4-empty shutdown break.
 
 ## Verification commands
 
