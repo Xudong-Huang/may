@@ -231,6 +231,10 @@ struct Head<T> {
 
     /// Global index of slot 0 in the head block.
     start: AtomicUsize,
+
+    /// Adaptive small-batch `bulk_pop` delay hint: `0` when idle, `> 0` while
+    /// reusing a recent observation of a concurrently advancing producer.
+    delay: AtomicUsize,
 }
 
 /// Producer position. `ptr` is the packed `(block | id)` word with `SWITCH`
@@ -279,6 +283,7 @@ impl<T> Queue<T> {
                 index: AtomicUsize::new(0),
                 block: AtomicPtr::new(ptr::null_mut()),
                 start: AtomicUsize::new(0),
+                delay: AtomicUsize::new(0),
             }),
             tail: CachePadded::new(Tail {
                 ptr: AtomicPtr::new(ptr::null_mut()),
@@ -546,6 +551,7 @@ impl<T> Queue<T> {
                 head = self.head.index.load(Ordering::Acquire);
                 continue;
             }
+            let mut tail_before = None;
             let end_id = if flags != 0 {
                 BLOCK_SIZE
             } else {
@@ -555,6 +561,7 @@ impl<T> Queue<T> {
                     head = self.head.index.load(Ordering::Acquire);
                     continue;
                 }
+                tail_before = Some(tail);
                 let (tail_block_ptr, tail_id) = unpack(tail);
                 if ptr::eq(head_block_ptr, tail_block_ptr) {
                     if id >= tail_id {
@@ -596,7 +603,10 @@ impl<T> Queue<T> {
                             | if next_has_next { HEAD_HAS_NEXT } else { 0 };
                         self.head.index.store(next_head, Ordering::Release);
                     }
-                    crate::delay_small_bulk_batch(len, BLOCK_SIZE);
+                    crate::delay_small_bulk_batch(len, BLOCK_SIZE, &self.head.delay, || {
+                        tail_before
+                            .is_some_and(|tail| self.tail.ptr.load(Ordering::Relaxed) != tail)
+                    });
                     let value = block.copy_to_bulk(id, len);
                     if block.mark_slots_read(len) {
                         Self::free_block(head_block_ptr);

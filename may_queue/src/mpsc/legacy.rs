@@ -206,6 +206,10 @@ struct Head<T> {
 
     /// Block containing the next pop index.
     block: AtomicPtr<BlockNode<T>>,
+
+    /// Adaptive small-batch `bulk_pop` delay hint: `0` when idle, `> 0` while
+    /// reusing a recent observation of a concurrently advancing producer.
+    delay: AtomicUsize,
 }
 
 impl<T> Head<T> {
@@ -213,6 +217,7 @@ impl<T> Head<T> {
         Head {
             index: AtomicUsize::new(0),
             block: AtomicPtr::new(block),
+            delay: AtomicUsize::new(0),
         }
     }
 }
@@ -496,15 +501,18 @@ impl<T> Queue<T> {
         if count == 0 {
             return SmallVec::new();
         }
+        let new_index = index + count;
         if DELAY {
-            crate::delay_small_bulk_batch(count, BLOCK_SIZE);
+            crate::delay_small_bulk_batch(count, BLOCK_SIZE, &self.head.delay, || {
+                let tail_index = self.push_index();
+                tail_index != new_index
+                    && tail_index.wrapping_sub(1) & !BLOCK_MASK == index & !BLOCK_MASK
+            });
         }
         let mut value = SmallVec::with_capacity(count);
         for i in start..ready_end {
             value.push(unsafe { head.get_ready(i) });
         }
-
-        let new_index = index + count;
         // Release pairs with `len`'s acquire load of the head index.
         self.head.index.store(new_index, Ordering::Release);
 
@@ -527,9 +535,10 @@ impl<T> Queue<T> {
     /// If the head slot has not been published yet, this may spin until the
     /// producer(s) that reserved the current block's slots publish them.
     ///
-    /// Small partial batches are briefly paused before copying to avoid
-    /// bouncing the producer's slot cache line; use
-    /// [`Self::bulk_pop_no_delay`] to skip that pause.
+    /// Small partial batches are briefly paused before copying when a
+    /// concurrent producer is observed advancing, to avoid bouncing the
+    /// producer's slot cache line; use [`Self::bulk_pop_no_delay`] to skip
+    /// that pause.
     ///
     /// # Safety
     ///
@@ -544,9 +553,9 @@ impl<T> Queue<T> {
     ///
     /// Use this from latency-sensitive consumers that drain many small
     /// batches, such as a scheduler moving newly spawned coroutines from a
-    /// global queue to a local run queue. The delay in [`Self::bulk_pop`] is
-    /// meant for tight streaming producers/consumers and would otherwise add
-    /// a spin pause to every small batch.
+    /// global queue to a local run queue. The adaptive delay in
+    /// [`Self::bulk_pop`] is meant for tight streaming producers/consumers
+    /// and can still add a spin pause to small batches.
     ///
     /// # Safety
     ///
@@ -597,7 +606,9 @@ impl<T> Queue<T> {
         // only pop within a block
         let end = bulk_end(pop_index, push_index);
         if DELAY {
-            crate::delay_small_bulk_batch(end - pop_index, BLOCK_SIZE);
+            crate::delay_small_bulk_batch(end - pop_index, BLOCK_SIZE, &self.head.delay, || {
+                self.push_index() != push_index
+            });
         }
         let value = head.copy_to_bulk(pop_index, end);
 

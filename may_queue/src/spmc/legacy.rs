@@ -191,6 +191,10 @@ struct Head<T> {
 
     /// Global index of slot 0 in the head block.
     start: AtomicUsize,
+
+    /// Adaptive small-batch `bulk_pop` delay hint: `0` when idle, `> 0` while
+    /// reusing a recent observation of a concurrently advancing producer.
+    delay: AtomicUsize,
 }
 
 /// Producer position. Only the single producer reads or writes `block`, and
@@ -236,6 +240,7 @@ impl<T> Queue<T> {
             head: CachePadded::new(Head {
                 ptr: AtomicPtr::new(ptr::null_mut()),
                 start: AtomicUsize::new(0),
+                delay: AtomicUsize::new(0),
             }),
             tail: CachePadded::new(Tail {
                 index: AtomicUsize::new(0),
@@ -514,9 +519,10 @@ impl<T> Queue<T> {
     /// Pop a batch of elements from the queue, or return an empty vec if the
     /// queue is empty. The batch never crosses a block boundary.
     ///
-    /// Small partial batches are briefly paused before copying to avoid
-    /// bouncing the producer's slot cache line; work stealing uses an
-    /// undelayed batch pop internally.
+    /// Small partial batches are briefly paused before copying when a
+    /// concurrent producer is observed advancing, to avoid bouncing the
+    /// producer's slot cache line; work stealing uses an undelayed batch pop
+    /// internally.
     ///
     /// The returned `SmallVec` stores up to `BLOCK_SIZE` values inline, so
     /// calling this with a large `T` on a small stack can use
@@ -539,6 +545,7 @@ impl<T> Queue<T> {
     #[inline]
     fn bulk_pop_inner<const DELAY: bool>(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         let mut head = self.head.ptr.load(Ordering::Acquire);
+        let mut tail_snapshot = 0usize;
 
         'outer: loop {
             head = head.map_addr(|a| a & !HEAD_SWITCH);
@@ -559,6 +566,7 @@ impl<T> Queue<T> {
                 0
             } else {
                 let push_index = self.tail.index.load(Ordering::Acquire);
+                tail_snapshot = push_index;
                 let tail_block = self.tail.block.load(Ordering::Acquire);
                 let push_id = push_index & BLOCK_MASK;
                 // empty: the head is in the tail block and has caught up with
@@ -600,6 +608,7 @@ impl<T> Queue<T> {
                     let pop_index = block_start + id;
 
                     let end;
+                    let mut fresh_tail = 0usize;
                     if has_next {
                         // Fully pushed: no rollback check, and copy the rest of
                         // the block.
@@ -623,6 +632,7 @@ impl<T> Queue<T> {
                             }
                             push_index = self.tail.index.load(Ordering::Acquire);
                         }
+                        fresh_tail = push_index;
                         end = std::cmp::min(block_start + BLOCK_SIZE, push_index);
                         let end_id = end & BLOCK_MASK;
                         if end_id == 0 {
@@ -653,7 +663,20 @@ impl<T> Queue<T> {
                     }
 
                     if DELAY {
-                        crate::delay_small_bulk_batch(end - pop_index, BLOCK_SIZE);
+                        crate::delay_small_bulk_batch(
+                            end - pop_index,
+                            BLOCK_SIZE,
+                            &self.head.delay,
+                            || {
+                                if has_next {
+                                    false
+                                } else if new_id == 0 {
+                                    fresh_tail != tail_snapshot
+                                } else {
+                                    self.tail.index.load(Ordering::Relaxed) != tail_snapshot
+                                }
+                            },
+                        );
                     }
                     // get the data
                     let value = block.copy_to_bulk(pop_index, end);

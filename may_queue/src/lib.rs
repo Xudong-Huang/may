@@ -31,13 +31,41 @@ pub mod spsc;
 /// brief pause lets producers fill the line/block first.
 pub(crate) const SMALL_BATCH_SPINS: usize = 64;
 
-/// Apply the small-batch adaptive `bulk_pop` delay when `len < limit`.
+/// Number of small `bulk_pop` batches that reuse a detected concurrent-producer
+/// pause before `progressed()` is polled again.
+pub(crate) const SMALL_BATCH_DELAY_REARM: usize = 16;
+
+/// Apply the small-batch `bulk_pop` pause to `delay` (a per-queue hint) when
+/// `len < limit`.
+///
+/// `delay > 0` means a concurrent producer was recently observed advancing
+/// while a small batch was claimed; the pause is then reused for the next
+/// `SMALL_BATCH_DELAY_REARM` small batches without polling. Once it reaches 0,
+/// `progressed()` decides whether the producer is advancing now and re-arms
+/// the hint. Sparse/latency-sensitive consumers whose producer is not moving
+/// leave the hint at 0 and skip the 64-spin pause.
 #[inline]
-pub(crate) fn delay_small_bulk_batch(len: usize, limit: usize) {
-    if len < limit {
-        for _ in 0..SMALL_BATCH_SPINS {
-            std::hint::spin_loop();
-        }
+pub(crate) fn delay_small_bulk_batch(
+    len: usize,
+    limit: usize,
+    delay: &atomic::AtomicUsize,
+    progressed: impl FnOnce() -> bool,
+) {
+    use std::sync::atomic::Ordering;
+
+    if len >= limit {
+        return;
+    }
+    let remaining = delay.load(Ordering::Relaxed);
+    if remaining != 0 {
+        delay.store(remaining - 1, Ordering::Relaxed);
+    } else if progressed() {
+        delay.store(SMALL_BATCH_DELAY_REARM - 1, Ordering::Relaxed);
+    } else {
+        return;
+    }
+    for _ in 0..SMALL_BATCH_SPINS {
+        std::hint::spin_loop();
     }
 }
 

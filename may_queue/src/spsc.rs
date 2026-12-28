@@ -146,6 +146,11 @@ struct Position<T> {
 
     /// The block in the linked list.
     block: AtomicPtr<BlockNode<T>>,
+
+    /// Adaptive small-batch `bulk_pop` delay hint (consumer head only): `0`
+    /// when idle, `> 0` while reusing a recent observation of a concurrently
+    /// advancing producer.
+    delay: AtomicUsize,
 }
 
 impl<T> Position<T> {
@@ -153,6 +158,7 @@ impl<T> Position<T> {
         Position {
             index: AtomicUsize::new(0),
             block: AtomicPtr::new(block),
+            delay: AtomicUsize::new(0),
         }
     }
 }
@@ -413,7 +419,9 @@ impl<T> Queue<T> {
         let head = unsafe { &*head_ptr };
         // only pop within a block
         let (new_index, len) = bulk_range(index, push_index);
-        crate::delay_small_bulk_batch(len, BLOCK_SIZE);
+        crate::delay_small_bulk_batch(len, BLOCK_SIZE, &self.head.delay, || {
+            self.tail.index.load(Ordering::Relaxed) != push_index
+        });
         let value = head.copy_to_bulk(index, len);
         self.commit_head(new_index, head_ptr);
         value
@@ -427,7 +435,9 @@ impl<T> Queue<T> {
         len: usize,
     ) -> SmallVec<[T; BLOCK_SIZE]> {
         let head = unsafe { &*head_ptr };
-        crate::delay_small_bulk_batch(len, BLOCK_SIZE);
+        crate::delay_small_bulk_batch(len, BLOCK_SIZE, &self.head.delay, || {
+            head.published() > (index & BLOCK_MASK) + len
+        });
         let value = head.copy_to_bulk(index, len);
         self.commit_head(index.wrapping_add(len), head_ptr);
         value

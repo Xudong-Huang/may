@@ -1,13 +1,14 @@
 # may_queue queue redesign handoff
 
-Date: 2026-12-26
-Branch: `master` (HEAD `bbee478`)
-Latest queue library commit: `9f49cd1`
-Latest queue test commit: `34014b3`
-Latest queue docs/changelog commit: `9f49cd1`
-Working tree (uncommitted): `spsc` per-block published count with
-`READY_SPINS`/`HAS_NEXT`/small-batch bulk delay, plus the matching
-handoff/changelog notes; other source matches `bbee478`.
+Date: 2026-12-28
+Branch: `master` (HEAD `52ef96d`)
+Latest queue library commit: `52ef96d` (clippy fixes after `efb6f10` spsc published count)
+Latest queue test commit: `ededa62`
+Latest queue docs/changelog commit: `16a6c09`
+Working tree (uncommitted): adaptive progress-gated small-batch `bulk_pop`
+delay across `spsc`/`mpsc`/`spmc`/`mpmc` (see "2026-12-28 adaptive
+small-batch bulk_pop delay" below) and the matching `may_queue/CHANGES.md`
+update; other source matches `52ef96d`.
 
 ## 2026-12-25 master state
 
@@ -928,10 +929,10 @@ legacy against origin/crossbeam before citing these ring rows. `mpsc`
    fixed the pop-only imbalance but regressed 4p4c/bulk benchmarks, so
    reverted); consider a `has_next`-aware `is_empty` fast path. `be3683f`
    added `#[inline]` + mid-block `HEAD_HAS_NEXT` upgrade to `mpmc` `pop`, and
-   `af741a8` added the small-batch adaptive delay to `mpmc::bulk_pop` (see
-   below; the sparse single-item latency tradeoff of the delay is tunable via
-   `SMALL_BATCH_SPINS`/`SMALL_BATCH_LIMIT`). Re-benchmark after the 2026-12-23
-   tweaks and the 2026-12-26 changes.
+   `af741a8` added the small-batch adaptive delay to `mpmc::bulk_pop` (now
+   progress-gated, see the 2026-12-28 section; `SMALL_BATCH_SPINS` and
+   `SMALL_BATCH_DELAY_REARM` tune pause length and reuse). Re-benchmark after
+   the 2026-12-23 tweaks and the 2026-12-26 changes.
 
 ## 2026-12-25 mpsc `has_next` experiment (no code change)
 
@@ -1279,6 +1280,70 @@ Investigation of the slow `bulk_1p1c_bench`/`bulk_4p4c_test` (~42/48 ms vs
   `smoke_bench_3` 3.75 -> 2.72 ms, `spawn_bench_1` 0.87 -> 0.69 ms.
   Verified `cargo test --lib` (306 pass), `--test schedule`,
   `--test io_timeout_windows`, and `--test co_io_windows`.
+
+## 2026-12-28 adaptive small-batch `bulk_pop` delay
+
+The unconditional 64-spin small-batch delay added a large latency to sparse
+`bulk_pop` calls (one item per call). It is now progress-gated in all four
+queues (uncommitted working tree; see header):
+
+- Shared helper in `lib.rs`: `delay_small_bulk_batch(len, limit, delay_hint,
+  progressed)` takes a per-queue `AtomicUsize` hint stored in the head cache
+  line (`mpmc::Head`, `spmc::Head` legacy/ring, `mpsc::Head` legacy/ring,
+  `spsc::Position` head; initialized to `0` in `Queue::new`).
+  - `len >= limit` (full block) returns immediately without touching the hint.
+  - `hint > 0`: decrement the hint (plain Relaxed load/store; lost updates
+    between consumers are benign) and spin `SMALL_BATCH_SPINS = 64` loop
+    iterations.
+  - `hint == 0`: call the lazy `progressed()` check (no producer-hot load on
+    the full-batch path); if it observed producer progress while claiming this
+    small batch, arm the hint to `SMALL_BATCH_DELAY_REARM - 1 = 15` and pause,
+    otherwise return without pausing.
+  - Once the hint reaches 0 it is re-checked on the next small batch; full
+    batches do not decrement it. Empty returns do not reset it (lockstep
+    streaming sees frequent empty returns while catching up, and resetting
+    there prevented the hint from staying armed).
+- Progress detection per backend:
+  - `mpmc`: `flags == 0` path records the pre-claim packed `tail.ptr` snapshot
+    and compares it with a Relaxed post-claim load; `flags != 0`
+    (`HEAD_HAS_NEXT`) has no tail snapshot, so it only reuses an already-armed
+    hint.
+  - `spmc` legacy: tail index snapshot from before the head CAS compared with
+    the fresh `push_index` already loaded in the `new_id == 0` branch, or a
+    Relaxed load in the `new_id != 0` branch; `has_next` blocks do not poll.
+  - `spmc` ring: tail index snapshot vs the fresh `next_tail` already loaded
+    on crossing, or a Relaxed load otherwise; `has_next` blocks do not poll.
+  - `mpsc` legacy/ring: `fast_bulk_pop` loads `push_index()` only when the
+    hint is 0 and requires the tail to be ahead of the claimed batch in the
+    same block; the tail fallback compares a fresh `push_index()` with its
+    pre-claim snapshot.
+  - `spsc`: head path re-reads `block.published()` and checks it advanced past
+    the claimed end; the tail fallback compares `tail.index` with its
+    snapshot.
+  - `bulk_pop_no_delay` paths are unchanged and ignore/do not arm the hint.
+- Measurements (Windows i7-12700H, temporary 1M-item probe since removed;
+  fixed-delay `52ef96d` vs adaptive):
+
+| Queue | Sparse fixed (ns/iter) | Sparse adaptive (ns/iter) | Stream bulk fixed (ms) | Stream bulk adaptive (ms) |
+|---|---:|---:|---:|---:|
+| `spsc` | ~2468 | 16.7 | 2.31 | 2.33 |
+| `mpsc` | ~2447 | 34.3 | 12.40 | 12.0-12.6 (2 runs) |
+| `spmc` | ~2216 | 25.1 | 3.30 | 2.88-3.10 (2 runs) |
+| `mpmc` | ~2451 | 23.9 | 12.84 | 12.85-12.97 (2 runs) |
+
+  Sparse numbers are single-threaded push + `bulk_pop`; fixed delay is
+  dominated by the 64-spin pause (this host's `pause` cost is higher than the
+  earlier handoff probes). Ring-feature adaptive sparse probes were ~24-36 ns
+  and streaming ~2.4 / 13.1 / 3.1 / 12.3 ms. Official bulk benches (`cargo
+  +nightly bench -p may_queue`) were near the fixed-delay baseline within
+  noise (mpmc `bulk_1p1c` 13.77 vs 12.10 ms, `bulk_4p4c` 18.65 vs 17.56 ms,
+  mpsc `bulk_pop_1p1c` 12.46 vs 12.12 ms, spmc `bulk_1p2c` 10.68 vs
+  10.60 ms, spsc `bulk_pop_1p1c` 2.58 vs 2.34 ms; high variance).
+- Verification: `cargo test -p may_queue` (86 pass), `--features ring` (89),
+  `--all-features` (89), `--no-default-features --lib` (86), `cargo check -p
+  may_queue --all-targets --all-features`, and `RUSTDOCFLAGS = "-D warnings"
+  cargo doc -p may_queue --no-deps` pass. `may_queue/CHANGES.md` `[Unreleased]`
+  and this handoff section are the doc updates.
 
 ## Verification commands
 

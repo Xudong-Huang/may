@@ -148,6 +148,9 @@ struct Head<T> {
     index: AtomicUsize,
     /// Block containing the next pop index.
     block: AtomicPtr<BlockNode<T>>,
+    /// Adaptive small-batch `bulk_pop` delay hint: `0` when idle, `> 0` while
+    /// reusing a recent observation of a concurrently advancing producer.
+    delay: AtomicUsize,
 }
 
 /// Producer position. Only the single producer reads or writes `block`, and
@@ -197,6 +200,7 @@ impl<T> Queue<T> {
             head: CachePadded::new(Head {
                 index: AtomicUsize::new(0),
                 block: AtomicPtr::new(ptr::null_mut()),
+                delay: AtomicUsize::new(0),
             }),
             tail: CachePadded::new(Tail {
                 index: AtomicUsize::new(0),
@@ -341,9 +345,10 @@ impl<T> Queue<T> {
     /// Pop a batch of elements from the queue, or return an empty vec if the
     /// queue is empty. The batch never crosses a block boundary.
     ///
-    /// Small partial batches are briefly paused before copying to avoid
-    /// bouncing the producer's slot cache line; work stealing uses an
-    /// undelayed batch pop internally.
+    /// Small partial batches are briefly paused before copying when a
+    /// concurrent producer is observed advancing, to avoid bouncing the
+    /// producer's slot cache line; work stealing uses an undelayed batch pop
+    /// internally.
     ///
     /// The returned `SmallVec` stores up to `BLOCK_SIZE` values inline, so
     /// calling this with a large `T` on a small stack can use
@@ -364,6 +369,7 @@ impl<T> Queue<T> {
     fn bulk_pop_inner<const DELAY: bool>(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         let backoff = Backoff::new();
         let mut head_index = self.head.index.load(Ordering::Acquire);
+        let mut tail_snapshot = 0usize;
         loop {
             if head_index & HEAD_SWITCH != 0 {
                 backoff.snooze();
@@ -380,6 +386,7 @@ impl<T> Queue<T> {
                 len = BLOCK_SIZE - start;
             } else {
                 let tail_index = self.tail.index.load(Ordering::Acquire);
+                tail_snapshot = tail_index;
                 if index == tail_index {
                     return SmallVec::new();
                 }
@@ -405,16 +412,26 @@ impl<T> Queue<T> {
             ) {
                 Ok(_) => {
                     let block = unsafe { &*block_ptr };
+                    let mut crossing_tail = 0usize;
                     if crossing {
                         let next = block.next.load(Ordering::Acquire);
                         let next_tail = self.tail.index.load(Ordering::Acquire);
+                        crossing_tail = next_tail;
                         let next_has_next = wrap_distance(end, next_tail) >= BLOCK_SIZE;
                         self.head.block.store(next, Ordering::Relaxed);
                         let next_head = end | if next_has_next { HEAD_HAS_NEXT } else { 0 };
                         self.head.index.store(next_head, Ordering::Release);
                     }
                     if DELAY {
-                        crate::delay_small_bulk_batch(len, BLOCK_SIZE);
+                        crate::delay_small_bulk_batch(len, BLOCK_SIZE, &self.head.delay, || {
+                            if has_next {
+                                false
+                            } else if crossing {
+                                crossing_tail != tail_snapshot
+                            } else {
+                                self.tail.index.load(Ordering::Relaxed) != tail_snapshot
+                            }
+                        });
                     }
                     let value = block.copy_to_bulk(index, len);
                     if block.mark_slots_read(len) {
