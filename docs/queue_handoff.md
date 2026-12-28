@@ -1,17 +1,16 @@
 # may_queue queue redesign handoff
 
 Date: 2026-12-28
-Branch: `master` (HEAD `816312d`)
-Latest queue library commit: `d038ab0` (adaptive progress-gated small-batch
-`bulk_pop` delay)
+Branch: `master` (code HEAD `98ebb85`)
+Latest queue library commit: `98ebb85` (`adaptive_bulk_delay` feature gate
+for the progress-adaptive small-batch `bulk_pop` delay; prior delay commit
+`d038ab0`)
 Latest queue benchmark/example commit: `816312d` (`spsc` bench `Backoff`
 reset and `mpmc_stress` consumer backoff fix)
 Latest queue test commit: `ededa62`
 Latest queue docs/changelog commit: `16a6c09`
-Working tree (uncommitted): `adaptive_bulk_delay` feature gate for the
-adaptive small-batch `bulk_pop` delay (`may_queue/Cargo.toml`,
-`may_queue/src/lib.rs`, `may_queue/README.md`), `may_queue/CHANGES.md`
-`[Unreleased]` note, and this handoff update; other source matches `816312d`.
+Working tree (uncommitted): none; handoff updates since `d038ab0` are in
+`816312d` and `98ebb85`.
 
 ## 2026-12-25 master state
 
@@ -1347,7 +1346,7 @@ queues (committed in `d038ab0`):
   may_queue --all-targets --all-features`, and `RUSTDOCFLAGS = "-D warnings"
   cargo doc -p may_queue --no-deps` pass. `may_queue/CHANGES.md` `[Unreleased]`
   and this handoff section are the doc updates.
-- Feature gate (uncommitted working tree): the adaptive delay is behind the
+- Feature gate (committed in `98ebb85`): the adaptive delay is behind the
   default-enabled `adaptive_bulk_delay` feature (`default = ["inner_cache",
   "adaptive_bulk_delay"]`). When disabled, `delay_small_bulk_batch` compiles
   to an `#[inline(always)]` no-op so `bulk_pop` skips the pause and never
