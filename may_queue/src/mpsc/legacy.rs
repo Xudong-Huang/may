@@ -495,7 +495,7 @@ impl<T> Queue<T> {
     /// The caller must ensure single-consumer access and pass the current head
     /// block for `index`.
     #[inline]
-    unsafe fn fast_bulk_pop<const DELAY: bool>(
+    unsafe fn fast_bulk_pop(
         &self,
         index: usize,
         head_ptr: *mut BlockNode<T>,
@@ -515,13 +515,11 @@ impl<T> Queue<T> {
             return SmallVec::new();
         }
         let new_index = index + count;
-        if DELAY {
-            crate::delay_small_bulk_batch(count, BLOCK_SIZE, &self.head.delay, || {
-                let tail_index = self.push_index();
-                tail_index != new_index
-                    && tail_index.wrapping_sub(1) & !BLOCK_MASK == index & !BLOCK_MASK
-            });
-        }
+        crate::delay_small_bulk_batch(count, BLOCK_SIZE, &self.head.delay, || {
+            let tail_index = self.push_index();
+            tail_index != new_index
+                && tail_index.wrapping_sub(1) & !BLOCK_MASK == index & !BLOCK_MASK
+        });
         let mut value = SmallVec::with_capacity(count);
         for i in start..ready_end {
             value.push(unsafe { head.get_ready(i) });
@@ -550,8 +548,7 @@ impl<T> Queue<T> {
     ///
     /// Small partial batches are briefly paused before copying when a
     /// concurrent producer is observed advancing, to avoid bouncing the
-    /// producer's slot cache line; use [`Self::bulk_pop_no_delay`] to skip
-    /// that pause.
+    /// producer's slot cache line.
     ///
     /// # Safety
     ///
@@ -559,25 +556,10 @@ impl<T> Queue<T> {
     /// includes `pop` and `bulk_pop`). The head position is updated with
     /// unsynchronized loads and stores.
     pub unsafe fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
-        unsafe { self.bulk_pop_inner::<true>() }
+        unsafe { self.bulk_pop_inner() }
     }
 
-    /// Like [`Self::bulk_pop`], but skips the small-batch adaptive delay.
-    ///
-    /// Use this from latency-sensitive consumers that drain many small
-    /// batches, such as a scheduler moving newly spawned coroutines from a
-    /// global queue to a local run queue. The adaptive delay in
-    /// [`Self::bulk_pop`] is meant for tight streaming producers/consumers
-    /// and can still add a spin pause to small batches.
-    ///
-    /// # Safety
-    ///
-    /// Same requirements as [`Self::bulk_pop`].
-    pub unsafe fn bulk_pop_no_delay(&self) -> SmallVec<[T; BLOCK_SIZE]> {
-        unsafe { self.bulk_pop_inner::<false>() }
-    }
-
-    unsafe fn bulk_pop_inner<const DELAY: bool>(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+    unsafe fn bulk_pop_inner(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         let pop_index = unsafe { self.head.index.unsync_load() };
         let mut head_ptr = self.head.block.load(Ordering::Acquire);
         if head_ptr.is_null() {
@@ -593,7 +575,7 @@ impl<T> Queue<T> {
                 std::hint::spin_loop();
             }
         }
-        let v = unsafe { self.fast_bulk_pop::<DELAY>(pop_index, head_ptr) };
+        let v = unsafe { self.fast_bulk_pop(pop_index, head_ptr) };
         if !v.is_empty() {
             return v;
         }
@@ -604,7 +586,7 @@ impl<T> Queue<T> {
         for _ in 0..READY_SPINS {
             std::hint::spin_loop();
             if head.is_ready(id) {
-                let v = unsafe { self.fast_bulk_pop::<DELAY>(pop_index, head_ptr) };
+                let v = unsafe { self.fast_bulk_pop(pop_index, head_ptr) };
                 if !v.is_empty() {
                     return v;
                 }
@@ -618,11 +600,9 @@ impl<T> Queue<T> {
 
         // only pop within a block
         let end = bulk_end(pop_index, push_index);
-        if DELAY {
-            crate::delay_small_bulk_batch(end - pop_index, BLOCK_SIZE, &self.head.delay, || {
-                self.push_index() != push_index
-            });
-        }
+        crate::delay_small_bulk_batch(end - pop_index, BLOCK_SIZE, &self.head.delay, || {
+            self.push_index() != push_index
+        });
         let value = head.copy_to_bulk(pop_index, end);
 
         let new_index = end;

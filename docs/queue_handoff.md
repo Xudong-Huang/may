@@ -1,20 +1,21 @@
 # may_queue queue redesign handoff
 
 Date: 2026-12-29
-Branch: `master` (HEAD `f8fc6c0`)
-Latest queue library commit: `f8fc6c0` (full-Miri lazy head-block init
-data-race fix, all-features clippy cleanups, backend doc wording, benchmark
-and handoff notes; prior library commit `98ebb85` gated
-`adaptive_bulk_delay`)
+Branch: `master` (HEAD `984ea3d`)
+Latest queue library commit: `d31f93b` (contended producer push backoff in
+`mpsc` legacy/ring and `mpmc`; prior queue commits `f8fc6c0` full-Miri lazy
+head-block init data-race fix and `98ebb85` `adaptive_bulk_delay` gate)
+Latest may commit: `984ea3d` (remove unused code)
 Latest queue benchmark/example commit: `816312d` (`spsc` bench `Backoff`
 reset and `mpmc_stress` consumer backoff fix)
 Latest queue test commit: `ededa62`
 Latest queue docs/changelog commit: `16a6c09` (pre-`f8fc6c0` handoff/changelog
 entries; `f8fc6c0` also updated `may_queue/CHANGES.md`)
-Working tree (uncommitted): producer contention backoff tuning for `mpsc`
-(`legacy`/`ring`) and `mpmc` (`contended_push_backoff`, block-switch/get
-`Backoff::snooze`), `may_queue/CHANGES.md` `[Unreleased]` entry, and the
-2026-12-29 handoff section.
+Working tree (uncommitted): remove `mpsc::Queue::bulk_pop_no_delay` (both
+backends) and its const-generic `DELAY` plumbing/tests/benches; switch the
+`may` scheduler `collect_global` and unix `drain_free_ev` callers to the
+adaptive `bulk_pop`; README/CHANGES/handoff updates (see "2026-12-29 remove
+mpsc `bulk_pop_no_delay`").
 
 ## 2026-12-25 master state
 
@@ -1552,6 +1553,37 @@ re-checked on the Intel host (i7-12700K, 20 logical CPUs, Linux 5.15):
   `mpsc::test::multi_2p1c_test`, `mpmc::tests::multi_producer_consumer`,
   `mpmc::tests::multi_consumer_bulk_pop`) pass; clippy all-targets
   all-features, fmt, and rustdoc `-D warnings` are clean.
+
+## 2026-12-29 remove mpsc `bulk_pop_no_delay`
+
+- The 2026-12-26 `mpsc::Queue::bulk_pop_no_delay` workaround existed because
+  the fixed 64-spin small-batch delay paused scheduler drains. Since the delay
+  became progress-gated (2026-12-28), using the normal delayed `bulk_pop` in
+  `Scheduler::collect_global` measured at parity with the undelayed method on
+  the AMD host (3 alternating rounds of saved `cargo +nightly bench --bench
+  lib` binaries, only `collect_global` switched):
+  - `smoke_bench_1`: no-delay 9.82 / 9.82 ms (round 1 outlier 11.55 ms) vs
+    `bulk_pop` 9.74 / 9.71 / 9.87 ms
+  - `spawn_bench`: no-delay 2.14 / 2.13 ms (round 1 outlier 18.1 ms) vs
+    `bulk_pop` 2.13 / 2.11 / 2.13 ms
+  - `spawn_bench_1`: no-delay 1.73 / 1.78 / 1.78 ms vs `bulk_pop` 1.73 / 1.73 /
+    1.76 ms
+- Removed `mpsc::Queue::bulk_pop_no_delay` from both `legacy` and `ring`
+  backends and removed the const-generic `DELAY` parameter on
+  `bulk_pop_inner`/`fast_bulk_pop` (they always call the adaptive delay
+  helper, which compiles to a no-op when `adaptive_bulk_delay` is disabled).
+  Removed its unit test (replaced by a `bulk_pop` multi-block test) and the
+  `single_thread_bulk_pop_no_delay_test`, `bulk_pop_no_delay_1p1c_bench`, and
+  `bulk_pop_no_delay_2p1c_test` benches.
+- `may` callers updated: `Scheduler::collect_global` (`src/scheduler.rs`) and
+  the unix selector's `drain_free_ev` (`src/io/sys/unix/select_loop.rs`) now
+  call `bulk_pop`. `spmc::Steal::steal_into` keeps its crate-private undelayed
+  `bulk_pop_no_delay` path (not part of the public API).
+- Verification: `cargo test -p may_queue` default (83 + 4 + 8), `--features
+  ring` (86 + 4 + 8), `--all-features` (86 + 4 + 8), `--no-default-features`
+  (83 + 4 + 8); `cargo test --lib` (311) and `cargo test --test schedule` (5);
+  `cargo clippy -p may_queue --all-targets --all-features -- -D warnings` and
+  `cargo clippy --all-targets -- -D warnings` clean; `cargo fmt` clean.
 
 ## Verification commands
 

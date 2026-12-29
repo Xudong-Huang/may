@@ -387,10 +387,10 @@ mod tests {
     }
 
     #[test]
-    fn queue_bulk_pop_no_delay() {
+    fn queue_bulk_pop_multiple_blocks() {
         let q = Queue::<usize>::new();
         // SAFETY: single consumer on this thread
-        assert!(unsafe { q.bulk_pop_no_delay() }.is_empty());
+        assert!(unsafe { q.bulk_pop() }.is_empty());
         let total = BLOCK_SIZE * 2 + 3;
         for i in 0..total {
             q.push(i);
@@ -398,7 +398,7 @@ mod tests {
         let mut got = Vec::new();
         loop {
             // SAFETY: single consumer on this thread
-            let v = unsafe { q.bulk_pop_no_delay() };
+            let v = unsafe { q.bulk_pop() };
             if v.is_empty() {
                 break;
             }
@@ -581,19 +581,6 @@ mod test {
     }
 
     #[bench]
-    fn single_thread_bulk_pop_no_delay_test(b: &mut Bencher) {
-        let q = Queue::new();
-        let mut i = 0;
-        b.iter(|| {
-            q.push(i);
-            // SAFETY: single consumer benchmark
-            let v = unsafe { q.bulk_pop_no_delay() };
-            assert_eq!(v.as_slice(), &[i]);
-            i += 1;
-        });
-    }
-
-    #[bench]
     fn multi_1p1c_test(b: &mut Bencher) {
         b.iter(|| {
             let q = Arc::new(Queue::new());
@@ -726,32 +713,6 @@ mod test {
     }
 
     #[bench]
-    fn bulk_pop_no_delay_1p1c_bench(b: &mut Bencher) {
-        b.iter(|| {
-            let q = Arc::new(Queue::new());
-            let total_work: usize = if cfg!(miri) { 200 } else { 1_000_000 };
-            // create worker threads that generate mono increasing index
-            let _q = q.clone();
-            // in other thread the value should be still 100
-            thread::spawn(move || {
-                for i in 0..total_work {
-                    _q.push(i);
-                }
-            });
-
-            let mut size = 0;
-            while size < total_work {
-                // SAFETY: single consumer benchmark
-                let v = unsafe { q.bulk_pop_no_delay() };
-                for (start, i) in v.iter().enumerate() {
-                    assert_eq!(*i, start + size);
-                }
-                size += v.len();
-            }
-        });
-    }
-
-    #[bench]
     fn bulk_2p1c_test(b: &mut Bencher) {
         b.iter(|| {
             let q = Arc::new(Queue::new());
@@ -777,43 +738,6 @@ mod test {
                     while size < total_work {
                         // SAFETY: single consumer thread
                         let v = unsafe { q.bulk_pop() };
-                        size += v.len();
-                        for data in v {
-                            total += data as u64;
-                        }
-                    }
-                });
-            });
-            assert!(q.is_empty());
-            assert_eq!(total, (0..total_work as u64).sum::<u64>());
-        });
-    }
-
-    #[bench]
-    fn bulk_pop_no_delay_2p1c_test(b: &mut Bencher) {
-        b.iter(|| {
-            let q = Arc::new(Queue::new());
-            let total_work: usize = if cfg!(miri) { 200 } else { 1_000_000 };
-            // create worker threads that generate mono increasing index
-            let mut total = 0u64;
-
-            thread::scope(|s| {
-                let threads = 20;
-                for i in 0..threads {
-                    let q = q.clone();
-                    s.spawn(move || {
-                        let len = total_work / threads;
-                        let start = i * len;
-                        for v in start..start + len {
-                            q.push(v);
-                        }
-                    });
-                }
-                s.spawn(|| {
-                    let mut size = 0;
-                    while size < total_work {
-                        // SAFETY: single consumer thread
-                        let v = unsafe { q.bulk_pop_no_delay() };
                         size += v.len();
                         for data in v {
                             total += data as u64;

@@ -30,11 +30,11 @@ holding up to one block's worth of values inline, so calling it with a large
 
 `bulk_pop` briefly pauses before copying a small non-empty partial batch
 (`len < BLOCK_SIZE`) to avoid bouncing the current slot cache line with a tight
-producer; empty returns and full-block batches are not delayed, and the delay
-is shared by all block queues. `mpsc::Queue::bulk_pop_no_delay` exposes the
-same batch pop without that pause for latency-sensitive callers (for example a
-scheduler draining small batches of tasks); `spmc::Steal::steal_into` uses the
-undelayed path internally.
+producer; empty returns and full-block batches are not delayed, the pause is
+progress-gated so sparse calls skip it, and the delay is shared by all block
+queues. `spmc::Steal::steal_into` uses an internal undelayed path because a
+thief usually steals a small batch and should not pause before running the
+stolen task.
 
 ## Quick start
 
@@ -125,8 +125,8 @@ operations as `unsafe fn` or keep the queue `!Sync`:
 
 - `spmc::Queue::push` is `unsafe` (single producer); use `Sender::push` or
   `Local::push_back`.
-- `mpsc::Queue::pop`/`bulk_pop`/`bulk_pop_no_delay`/`peek` are `unsafe`
-  (single consumer); use the `Receiver` methods.
+- `mpsc::Queue::pop`/`bulk_pop`/`peek` are `unsafe` (single consumer); use the
+  `Receiver` methods.
 - `spsc::Queue` is `!Sync` and has no split handles of its own; use
   `spsc::channel()`/`Queue::split()`.
 
