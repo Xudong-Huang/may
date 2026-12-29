@@ -85,6 +85,26 @@ pub(crate) fn delay_small_bulk_batch(
 ) {
 }
 
+/// Extra `spin_loop` iterations after a failed producer tail CAS.
+const CONTENDED_PUSH_SPINS: usize = 16;
+
+/// Back off after a producer push has already failed one tail CAS.
+///
+/// The first failure uses plain `Backoff::spin`, so an isolated collision pays
+/// only the original backoff cost. If the retry also fails, `Backoff::spin`
+/// caps at 64 iterations and is fresh on every push, so under many-producer
+/// contention retries keep colliding on the shared tail word. Add a fixed
+/// pause and yield so the producer that won the CAS can make progress, and so
+/// contending producers stay fair.
+#[inline]
+pub(crate) fn contended_push_backoff(backoff: &crossbeam_utils::Backoff) {
+    backoff.spin();
+    for _ in 0..CONTENDED_PUSH_SPINS {
+        std::hint::spin_loop();
+    }
+    std::thread::yield_now();
+}
+
 #[cfg(all(nightly, test))]
 mod test_queue {
     pub trait ScBlockPop<T> {

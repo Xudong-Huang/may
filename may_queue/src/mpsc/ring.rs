@@ -122,8 +122,11 @@ impl<T> BlockNode<T> {
     fn get(&self, id: usize) -> T {
         debug_assert!(id < BLOCK_SIZE);
         let data = unsafe { self.data.get_unchecked(id) };
-        while data.ready.load(Ordering::Acquire) == 0 {
-            std::hint::spin_loop();
+        if data.ready.load(Ordering::Acquire) == 0 {
+            let backoff = Backoff::new();
+            while data.ready.load(Ordering::Acquire) == 0 {
+                backoff.snooze();
+            }
         }
         unsafe { data.value.get().read().assume_init() }
     }
@@ -278,13 +281,14 @@ impl<T> Queue<T> {
     /// push a value to the back of queue
     pub fn push(&self, v: T) {
         let backoff = Backoff::new();
+        let mut failed_once = false;
         let mut tail_index = self.tail.index.load(Ordering::Acquire);
         let mut cached_block_start = usize::MAX;
         let mut block_ptr = ptr::null_mut();
 
         loop {
             if tail_index & TAIL_SWITCH != 0 {
-                backoff.spin();
+                backoff.snooze();
                 tail_index = self.tail.index.load(Ordering::Acquire);
                 cached_block_start = usize::MAX;
                 continue;
@@ -367,7 +371,12 @@ impl<T> Queue<T> {
                 }
                 Err(old) => {
                     tail_index = old;
-                    backoff.spin();
+                    if failed_once {
+                        crate::contended_push_backoff(&backoff);
+                    } else {
+                        failed_once = true;
+                        backoff.spin();
+                    }
                 }
             }
         }

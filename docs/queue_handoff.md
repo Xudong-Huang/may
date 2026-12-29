@@ -1,19 +1,20 @@
 # may_queue queue redesign handoff
 
-Date: 2026-12-28
-Branch: `master` (code HEAD `98ebb85`)
-Latest queue library commit: `98ebb85` (`adaptive_bulk_delay` feature gate
-for the progress-adaptive small-batch `bulk_pop` delay; prior delay commit
-`d038ab0`)
+Date: 2026-12-29
+Branch: `master` (HEAD `f8fc6c0`)
+Latest queue library commit: `f8fc6c0` (full-Miri lazy head-block init
+data-race fix, all-features clippy cleanups, backend doc wording, benchmark
+and handoff notes; prior library commit `98ebb85` gated
+`adaptive_bulk_delay`)
 Latest queue benchmark/example commit: `816312d` (`spsc` bench `Backoff`
 reset and `mpmc_stress` consumer backoff fix)
 Latest queue test commit: `ededa62`
-Latest queue docs/changelog commit: `16a6c09`
-Working tree (uncommitted): full-Miri data-race fix for lazy head-block
-initialization in `mpsc` (`legacy`/`ring`) and `spsc::Queue::peek`, clippy
-cleanups (`spmc/ring.rs`, `mpmc_stress.rs`), backend doc wording,
-`may_queue/CHANGES.md` `[Unreleased]` Fixed entry, and this handoff update;
-other source matches `98ebb85`.
+Latest queue docs/changelog commit: `16a6c09` (pre-`f8fc6c0` handoff/changelog
+entries; `f8fc6c0` also updated `may_queue/CHANGES.md`)
+Working tree (uncommitted): producer contention backoff tuning for `mpsc`
+(`legacy`/`ring`) and `mpmc` (`contended_push_backoff`, block-switch/get
+`Backoff::snooze`), `may_queue/CHANGES.md` `[Unreleased]` entry, and the
+2026-12-29 handoff section.
 
 ## 2026-12-25 master state
 
@@ -1500,6 +1501,57 @@ Unlike the earlier i7-12700K rows, on this AMD host `mpsc` and `mpmc`
 `multi_2p1c_test` trail crossbeam (95 vs 77 ms and 100 vs 79 ms) and `mpmc`
 `multi_1p1c_test` is roughly tied; overall times are higher and noisier than
 the i7 host. Treat these as host-specific until re-checked on the i7 host.
+(These rows predate the 2026-12-29 producer contention backoff below.)
+
+## 2026-12-29 2p1c producer contention backoff
+
+Investigation of why `mpsc`/`mpmc` `multi_2p1c_test` trailed crossbeam on the
+AMD host (Ryzen 9 5900X, 24 logical CPUs, Linux 5.15, nightly 1.102), then
+re-checked on the Intel host (i7-12700K, 20 logical CPUs, Linux 5.15):
+
+- A temporary 20-producer probe (since removed) measured push-only, pop-only,
+  1p1c, and 20p1c per queue on AMD: `mpsc` push-only ~65 ms, 20p1c ~85-95 ms;
+  `mpmc` push-only ~71 ms, 20p1c ~95-100 ms; crossbeam push-only ~60 ms,
+  20p1c ~70-80 ms. Consumer completion matched producer completion; the
+  consumer was not the bottleneck, but its presence slowed producers by ~30%.
+- Backoff root cause: `Queue::push` creates a fresh `Backoff` per call and
+  `Backoff::spin` caps at 64 `spin_loop` iterations, so with 20 producers on
+  the same tail CAS a failed producer retries quickly and keeps re-colliding;
+  crossbeam's slightly heavier failure/pop path spaces retries naturally.
+  Sweeps adding a fixed pause after failed CAS (32..384 `spin_loop`) dropped
+  the AMD 20p1c time monotonically toward the single-thread bound (~14-18 ms),
+  but paid that fixed latency on the first collision too (and even more on
+  Intel, where `PAUSE` is slower).
+- Adaptive change: the first failed tail CAS in a push keeps plain
+  `Backoff::spin` (so an isolated collision pays the original latency, and the
+  uncontended fast path never enters backoff). If the retry also fails, the
+  push calls shared `contended_push_backoff` in `lib.rs` (`Backoff::spin`, 16
+  extra `spin_loop` iterations, `yield_now`), pacing sustained retry storms
+  while keeping contended producers fair. Applies to `mpsc` (`legacy`/`ring`)
+  and `mpmc` push; block-switch waits in those backends use `Backoff::snooze`;
+  `BlockNode::get` in `mpsc` (`legacy`/`ring`) and `mpmc` uses `Backoff::snooze`
+  on the wait path.
+- 3-round medians, same-session crossbeam controls:
+
+| Host | Bench | Before | Adaptive | Crossbeam |
+|---|---|---:|---:|---:|
+| AMD | `mpsc::test::multi_2p1c_test` | 95.16 ms | 62.88 ms | 80.37 ms |
+| AMD | `mpmc::test::multi_2p1c_test` | 100.15 ms | 65.55 ms | 80.22 ms |
+| Intel | `mpsc::test::multi_2p1c_test` | 24.60 ms | 25.85 ms | 50.39 ms |
+| Intel | `mpmc::test::multi_2p1c_test` | 25.94 ms | 25.82 ms | 56.13 ms |
+
+  For comparison, an always-escalated variant (fixed 32 `spin_loop` +
+  `yield_now` on every failed CAS) measured Intel `mpsc` 24.54 ms / `mpmc`
+  20.21 ms and AMD `mpsc` 35.31 ms / `mpmc` 32.63 ms; adaptive was chosen to
+  avoid adding first-collision latency. On Intel the baseline was already
+  ~2x faster than crossbeam; adaptive stays within ~5% of baseline (within
+  host noise) and remains ~2x faster than crossbeam.
+- Verification: `cargo test -p may_queue` default/ring/all-features/no-default
+  (86/89 + 4 + 8) and `cargo test --lib` (311) pass; affected Miri tests
+  (`mpsc::test::multi_2p1c_test`, `mpsc::test::bulk_2p1c_test`, ring
+  `mpsc::test::multi_2p1c_test`, `mpmc::tests::multi_producer_consumer`,
+  `mpmc::tests::multi_consumer_bulk_pop`) pass; clippy all-targets
+  all-features, fmt, and rustdoc `-D warnings` are clean.
 
 ## Verification commands
 
