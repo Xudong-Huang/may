@@ -498,7 +498,7 @@ fn producer_worker(shared: Arc<Shared>, idx: usize, producer: usize, seed: u64) 
 
         // Backpressure: check the length only every LEN_CHECK_INTERVAL pushes
         // and wait for consumers to drain when the queue is at/over the cap.
-        if shared.max_len != 0 && seq % LEN_CHECK_INTERVAL == 0 {
+        if shared.max_len != 0 && seq.is_multiple_of(LEN_CHECK_INTERVAL) {
             let mut wait_streak = 0usize;
             while queue.len() >= shared.max_len {
                 if shared.stopping() || shared.stop_producers.load(Ordering::Relaxed) {

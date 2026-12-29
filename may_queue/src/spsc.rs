@@ -299,7 +299,7 @@ impl<T> Queue<T> {
             return None;
         }
 
-        let head = unsafe { &*self.head.block.unsync_load() };
+        let head = unsafe { &*self.head.block.load(Ordering::Acquire) };
         Some(unsafe { head.peek(index) })
     }
 

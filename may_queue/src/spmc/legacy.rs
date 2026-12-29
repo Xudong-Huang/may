@@ -210,9 +210,10 @@ struct Tail<T> {
 
 /// spmc unbounded queue
 ///
-/// On 64-bit targets this uses the original packed-pointer head algorithm; see
-/// the [`spmc`](super) module documentation for the accepted provenance/ABA
-/// caveats.
+/// This is the default backend (selected when the `ring` feature is
+/// disabled); it uses the original packed-pointer head algorithm on all
+/// targets. See the [`spmc`](super) module documentation for the accepted
+/// provenance/ABA caveats.
 #[derive(Debug)]
 pub struct Queue<T> {
     // ----------------------------------------

@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix a data race found by Miri in `mpsc` (`legacy` and `ring` backends) and `spsc::Queue::peek`: the consumer read the head block pointer with `unsync_load` while the first producer published the initial block into it; the consumer now uses an atomic `Acquire` load of the head block
 - Reset the `Backoff` after each successful pop in the `spsc` `multi_1p1c_test` benchmark so empty-poll bursts do not leave it calling `yield_now()` on every miss (matching the fresh backoff per pop used by the other queue benchmarks)
 - Fix the `mpmc_stress` example's consumer empty-poll backoff: advance `empty_streak` on every empty poll so the spin-then-sleep ladder actually sleeps after `SPIN_LIMIT` spins, and use a separate streak for the 4-empty shutdown check after producers finish
 

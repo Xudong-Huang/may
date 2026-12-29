@@ -165,9 +165,9 @@ struct Tail<T> {
 
 /// spmc unbounded queue
 ///
-/// On non-64-bit targets this uses the ring-index plus block-hint algorithm;
-/// see the [`spmc`](super) module documentation for the theoretical index-wrap
-/// ABA caveat.
+/// This is the `ring` feature backend; it uses the ring-index plus block-hint
+/// algorithm on all targets. See the [`spmc`](super) module documentation for
+/// the theoretical index-wrap ABA caveat.
 #[derive(Debug)]
 pub struct Queue<T> {
     // ----------------------------------------
@@ -379,11 +379,10 @@ impl<T> Queue<T> {
             let has_next = head_index & HEAD_HAS_NEXT != 0;
             let index = head_index & INDEX_MASK;
             let start = index & BLOCK_MASK;
-            let len;
-            if has_next {
+            let len = if has_next {
                 // The whole block is already pushed; consume the rest of it
                 // without loading the tail.
-                len = BLOCK_SIZE - start;
+                BLOCK_SIZE - start
             } else {
                 let tail_index = self.tail.index.load(Ordering::Acquire);
                 tail_snapshot = tail_index;
@@ -391,8 +390,8 @@ impl<T> Queue<T> {
                     return SmallVec::new();
                 }
                 let available = wrap_distance(index, tail_index);
-                len = std::cmp::min(available, BLOCK_SIZE - start);
-            }
+                std::cmp::min(available, BLOCK_SIZE - start)
+            };
 
             let block_ptr = self.head.block.load(Ordering::Acquire);
             let end = (index + len) & INDEX_MASK;

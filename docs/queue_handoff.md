@@ -9,8 +9,11 @@ Latest queue benchmark/example commit: `816312d` (`spsc` bench `Backoff`
 reset and `mpmc_stress` consumer backoff fix)
 Latest queue test commit: `ededa62`
 Latest queue docs/changelog commit: `16a6c09`
-Working tree (uncommitted): none; handoff updates since `d038ab0` are in
-`816312d` and `98ebb85`.
+Working tree (uncommitted): full-Miri data-race fix for lazy head-block
+initialization in `mpsc` (`legacy`/`ring`) and `spsc::Queue::peek`, clippy
+cleanups (`spmc/ring.rs`, `mpmc_stress.rs`), backend doc wording,
+`may_queue/CHANGES.md` `[Unreleased]` Fixed entry, and this handoff update;
+other source matches `98ebb85`.
 
 ## 2026-12-25 master state
 
@@ -872,12 +875,13 @@ legacy against origin/crossbeam before citing these ring rows. `mpsc`
    changes.
 2. **mpsc perf**: master now defaults to `legacy` (original packed-pointer tail
    + `block_start` + `ensure_next_next` + `READY_SPINS`), so the earlier ring
-   backend gap vs origin no longer applies directly. Run fresh alternating
-   rounds of `legacy` vs crossbeam controls on Linux and Windows (especially
-   Windows 1p1c) and record the numbers. The `ring` backend stays behind the
-   `ring` feature; its measured rows remain in "mpsc performance". Keep `mpsc`
-   `BLOCK_SHIFT` at 6. Working tree also carries the small-batch
-   `bulk_pop` adaptive delay for both mpsc backends (see below).
+   backend gap vs origin no longer applies directly. Fresh Linux alternating
+   rounds of `legacy` vs crossbeam controls were recorded in the 2026-12-28
+   section below; Windows rounds (especially 1p1c) are still pending. The
+   `ring` backend stays behind the `ring` feature; its measured rows remain in
+   "mpsc performance". Keep `mpsc` `BLOCK_SHIFT` at 6. The small-batch
+   `bulk_pop` adaptive delay for both mpsc backends is committed
+   (`668277f`/`9f49cd1`/`d038ab0`, feature-gated in `98ebb85`).
 3. **spmc**: master now defaults to `legacy`, recovering the original public
    `pop` `1p2c` performance (see the 2026-12-21 spmc update table: Windows
    23.75 ms vs crossbeam 56.91 ms; WSL2 25.6-26.3 ms vs crossbeam 46.3-47.8
@@ -887,8 +891,9 @@ legacy against origin/crossbeam before citing these ring rows. `mpsc`
    2026-12-25/26 `has_next` and small-batch `bulk_pop` delay optimizations are
    implemented in both backends (committed in `34014b3`/`47df108`/`7856d63`,
    see the sections below) and give a large `pop`/streaming-bulk win when the
-   producer is ahead. Fresh multi-round benchmarks of legacy on master
-   (Linux + Windows) are still worth recording.
+   producer is ahead. Fresh Linux alternating rounds of legacy on master are
+   recorded in the 2026-12-28 section below; Windows rounds are still worth
+   recording.
 4. **32-bit soundness**: the `ring` backends mask indices into the
    `0..SWITCH` ring, so indices repeat every ~2^31 pushes (`mpsc` ring) or
    ~2^30 pushes (`spmc` ring and `mpmc`) on 32-bit; a thread stalled across a
@@ -904,22 +909,33 @@ legacy against origin/crossbeam before citing these ring rows. `mpsc`
    `portable-atomic`; see rejected approaches.
 5. **Full Miri**: the boxed `AtomicOption` fallback stores the boxed value
    behind an `AtomicPtr`, preserving pointer provenance, so the pre-existing
-   `atomic_option::tests::boxed_concurrent_hand_off` Miri failure is fixed;
-   `cargo +nightly miri test -p may_queue --lib` and
-   `cargo +nightly miri test -p may_queue --test block_alloc_stack` pass
-   (re-verify after `527ae5e`/`3216652`/`7d67f9b`). Ring wrap tests require
-   `--features ring` and live at `mpsc::ring::tests::index_wrap` /
-   `spmc::ring::tests::index_wrap` (verified on this checkout). The default
-   legacy packed-pointer backends carry the accepted provenance/ABA caveat
-   documented in their module docs.
-6. **`mpsc_list_v1.rs`** remains untouched and was not reviewed for
-   ABA/reclamation issues in this pass; `mpsc_list.rs` was removed.
-7. **Minor docs**: `mpsc::Queue::len` now documents approximate semantics
-   (resolved). Some backend struct docs still say "On 64-bit targets this
-   uses..." in `mpsc/legacy.rs` and `spmc/legacy.rs` and "On non-64-bit
-   targets..." in the `ring` files even though backend selection is now the
-   `ring` feature on all targets; root `docs/` is excluded from published
-   crate package.
+   `atomic_option::tests::boxed_concurrent_hand_off` Miri failure is fixed.
+   Re-verified 2026-12-28: full Miri found a data race in `mpsc` (legacy and
+   ring) and `spsc::Queue::peek` between the consumer's `head.block`
+   `unsync_load` and the first producer's lazy-init `head.block` `Release`
+   store; the consumer now uses an atomic `Acquire` load (fixed in the
+   working tree, see the 2026-12-28 section below). After the fix,
+   `cargo +nightly miri test -p may_queue --lib` (86 passed),
+   `cargo +nightly miri test -p may_queue --test block_alloc_stack` (4 passed),
+   the ring wrap tests (`mpsc::ring::tests::index_wrap`,
+   `mpsc::ring::tests::drop_drops_every_value_once_across_wrap`,
+   `spmc::ring::tests::index_wrap`), and ring `mpsc::test::bulk_2p1c_test`
+   pass. The default legacy packed-pointer backends carry the accepted
+   provenance/ABA caveat documented in their module docs.
+6. **`mpsc_list_v1.rs`**: reviewed in the 2026-12-28 pass (no code change):
+   nodes are refcounted (handle + list), the consumer-only `advance` clears the
+   link bit and frees the old tail only after observing `next` with `Acquire`,
+   `push` only dereferences `prev` returned by the head swap (which cannot be
+   retired until its `next` link is published), and `Entry::remove` claims
+   values with an `AtomicOption` swap while concurrent `pop`/`peek_with` wait
+   or retire tombstones. Producer `tail` loads are `Relaxed` but only compared,
+   never dereferenced. `remove_races_with_pop` passes under full Miri.
+   `mpsc_list.rs` was removed.
+7. **Minor docs**: resolved in the 2026-12-28 pass: `mpsc/legacy.rs`,
+   `mpsc/ring.rs`, `spmc/legacy.rs`, and `spmc/ring.rs` `Queue` docs now
+   describe the `ring`-feature backend selection on all targets instead of
+   "On 64-bit/non-64-bit targets" wording. Root `docs/` is excluded from the
+   published crate package.
 8. **mpmc**: the single hybrid backend is implemented and tested (stable tests,
    `mpmc_stress`, and Miri on key concurrent tests). The `mpmc` ring backend
    was removed (`fd4ba78`); `c454691` and `5d79887` added Release spare links,
@@ -933,8 +949,9 @@ legacy against origin/crossbeam before citing these ring rows. `mpsc`
    added `#[inline]` + mid-block `HEAD_HAS_NEXT` upgrade to `mpmc` `pop`, and
    `af741a8` added the small-batch adaptive delay to `mpmc::bulk_pop` (now
    progress-gated, see the 2026-12-28 section; `SMALL_BATCH_SPINS` and
-   `SMALL_BATCH_DELAY_REARM` tune pause length and reuse). Re-benchmark after
-   the 2026-12-23 tweaks and the 2026-12-26 changes.
+   `SMALL_BATCH_DELAY_REARM` tune pause length and reuse). Fresh Linux
+   alternating rounds after the 2026-12-23 and 2026-12-26 changes are recorded
+   in the 2026-12-28 section below.
 
 ## 2026-12-25 mpsc `has_next` experiment (no code change)
 
@@ -1410,6 +1427,79 @@ benchmark-only `Backoff` reuse bug:
   `wait_backoff` never reached `SPIN_LIMIT` and never slept during normal
   operation; it now advances on every empty poll, with a separate
   `done_empty_streak` for the 4-empty shutdown break.
+
+## 2026-12-28 full Miri race fix and docs/clippy cleanup
+
+### Miri-found lazy-init data race
+
+Full Miri (`cargo +nightly miri test -p may_queue --lib`) failed on
+`mpsc::test::bulk_2p1c_test` with a data race: the first producer's lazy
+initialization stored the initial block into `head.block` with `Release` while
+the consumer read `head.block` with `unsync_load` (a non-atomic read) in
+`pop`, `bulk_pop_inner`, and `peek`. The same pattern existed in
+`mpsc/ring.rs` and `spsc::Queue::peek`. The consumer now loads `head.block`
+with `Ordering::Acquire` since the first producer publishes it; the
+consumer-owned `head.index` still uses `unsync_load`. Added a `Head::block`
+comment documenting the cross-thread initialization store.
+
+Verification after the fix: full Miri default-feature lib (86 passed, 666.89s),
+`cargo +nightly miri test -p may_queue --test block_alloc_stack` (4 passed),
+ring wrap tests (`mpsc::ring::tests::index_wrap`,
+`mpsc::ring::tests::drop_drops_every_value_once_across_wrap`,
+`spmc::ring::tests::index_wrap`) and ring `mpsc::test::bulk_2p1c_test` under
+Miri passed. `cargo test -p may_queue` passes with default, `ring`,
+`--all-features`, `--no-default-features`, and each single default feature
+(86/89 + 4 + 8); `cargo test --lib` (311 passed) also passes.
+
+### Docs and clippy cleanup
+
+- Replaced stale "On 64-bit/non-64-bit targets..." backend docs in
+  `mpsc/{legacy,ring}.rs` and `spmc/{legacy,ring}.rs` with `ring`-feature
+  selection wording on all targets.
+- Fixed all-features clippy warnings in `spmc/ring.rs` (`needless_late_init`)
+  and `mpmc_stress.rs` (`is_multiple_of`); `cargo clippy -p may_queue
+  --all-targets --all-features -- -D warnings` is clean.
+- Reviewed `mpsc_list_v1.rs`; no ABA/reclamation issues found (open item 6).
+
+### Fresh Linux benchmarks (default features)
+
+Host: Linux 5.15.0-139-generic x86_64, AMD Ryzen 9 5900X (12 cores / 24
+threads), rustc 1.102.0-nightly (59cbdee2e 2026-11-17). `cargo +nightly bench
+-p may_queue` with default features (legacy `mpsc`/`spmc`, hybrid `mpmc`),
+3 alternating rounds, medians. Crossbeam values are same-binary controls
+(`*_crossbeam_*` benches). The host is noisy and unpinned, so 1p1c numbers are
+scheduler-placement sensitive.
+
+| Queue | Bench | May | Crossbeam |
+|---|---|---:|---:|
+| `spsc` | `single_thread_test` | 1.70 ns | — |
+| `spsc` | `multi_1p1c_test` | 4.52 ms | — |
+| `spsc` | `bulk_pop_1p1c_bench` | 4.09 ms | — |
+| `mpsc` | `single_thread_test` | 4.42 ns | — |
+| `mpsc` | `single_thread_bulk_pop_test` | 28.68 ns | — |
+| `mpsc` | `single_thread_bulk_pop_no_delay_test` | 29.02 ns | — |
+| `mpsc` | `multi_1p1c_test` | 19.32 ms | 24.23 ms |
+| `mpsc` | `multi_2p1c_test` | 95.16 ms | 76.84 ms |
+| `mpsc` | `bulk_pop_1p1c_bench` | 20.01 ms | — |
+| `mpsc` | `bulk_pop_no_delay_1p1c_bench` | 19.98 ms | — |
+| `mpsc` | `bulk_2p1c_test` | 60.95 ms | — |
+| `mpsc` | `bulk_pop_no_delay_2p1c_test` | 81.63 ms | — |
+| `spmc` | `single_thread_test` | 4.43 ns | — |
+| `spmc` | `multi_1p1c_test` | 17.47 ms | 24.30 ms |
+| `spmc` | `multi_1p2c_test` | 14.66 ms | 84.96 ms |
+| `spmc` | `bulk_1p2c_test` | 11.43 ms | — |
+| `mpmc` | `single_thread_test` | 7.05 ns | 10.40 ns |
+| `mpmc` | `multi_1p1c_test` | 24.61 ms | 24.28 ms |
+| `mpmc` | `multi_2p1c_test` | 100.15 ms | 78.96 ms |
+| `mpmc` | `multi_1p2c_test` | 51.34 ms | 87.70 ms |
+| `mpmc` | `multi_4p4c_test` | 46.47 ms | 64.36 ms |
+| `mpmc` | `bulk_1p1c_bench` | 21.81 ms | — |
+| `mpmc` | `bulk_4p4c_test` | 61.21 ms | — |
+
+Unlike the earlier i7-12700K rows, on this AMD host `mpsc` and `mpmc`
+`multi_2p1c_test` trail crossbeam (95 vs 77 ms and 100 vs 79 ms) and `mpmc`
+`multi_1p1c_test` is roughly tied; overall times are higher and noisier than
+the i7 host. Treat these as host-specific until re-checked on the i7 host.
 
 ## Verification commands
 

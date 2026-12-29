@@ -205,6 +205,9 @@ struct Head<T> {
     index: AtomicUsize,
 
     /// Block containing the next pop index.
+    ///
+    /// The consumer loads this with `Acquire` (not `unsync_load`): the first
+    /// producer stores the initial block here during lazy initialization.
     block: AtomicPtr<BlockNode<T>>,
 
     /// Adaptive small-batch `bulk_pop` delay hint: `0` when idle, `> 0` while
@@ -235,8 +238,9 @@ struct Tail<T> {
 
 /// An unbounded multi-producer, single-consumer queue.
 ///
-/// On 64-bit targets this uses the original packed-pointer tail algorithm;
-/// see the [`mpsc`](super) module documentation for the accepted
+/// This is the default backend (selected when the `ring` feature is
+/// disabled); it uses the original packed-pointer tail algorithm on all
+/// targets. See the [`mpsc`](super) module documentation for the accepted
 /// provenance/ABA caveats.
 #[derive(Debug)]
 pub struct Queue<T> {
@@ -415,7 +419,7 @@ impl<T> Queue<T> {
     /// includes `pop` and `bulk_pop`). The head position is updated with
     /// unsynchronized loads and stores.
     pub unsafe fn pop(&self) -> Option<T> {
-        let mut head_ptr = unsafe { self.head.block.unsync_load() };
+        let mut head_ptr = self.head.block.load(Ordering::Acquire);
         if head_ptr.is_null() {
             std::hint::cold_path();
             loop {
@@ -566,7 +570,7 @@ impl<T> Queue<T> {
 
     unsafe fn bulk_pop_inner<const DELAY: bool>(&self) -> SmallVec<[T; BLOCK_SIZE]> {
         let pop_index = unsafe { self.head.index.unsync_load() };
-        let mut head_ptr = unsafe { self.head.block.unsync_load() };
+        let mut head_ptr = self.head.block.load(Ordering::Acquire);
         if head_ptr.is_null() {
             std::hint::cold_path();
             loop {
@@ -655,7 +659,7 @@ impl<T> Queue<T> {
     /// while the returned reference is held.
     #[inline]
     pub unsafe fn peek(&self) -> Option<&T> {
-        let mut head_ptr = unsafe { self.head.block.unsync_load() };
+        let mut head_ptr = self.head.block.load(Ordering::Acquire);
         if head_ptr.is_null() {
             std::hint::cold_path();
             loop {
