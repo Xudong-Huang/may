@@ -43,7 +43,7 @@ impl SingleSelector {
 
 pub(crate) struct Selector {
     // 128 should be fine for max io threads
-    vec: SmallVec<[SingleSelector; 128]>,
+    vec: SmallVec<SingleSelector, 128>,
 }
 
 impl Selector {

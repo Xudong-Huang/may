@@ -24,7 +24,7 @@ used standalone.
 All queues are unbounded and store values in linked blocks. `Queue::new` is a
 `const fn` across `spsc`, `mpsc`, `spmc`, and `mpmc` — blocks are allocated
 lazily on the first `push`, so queues can be placed in `static`s with zero
-allocation if never pushed to. `bulk_pop` returns a `SmallVec<[T; BLOCK_SIZE]>`
+allocation if never pushed to. `bulk_pop` returns a `SmallVec<T, BLOCK_SIZE>`
 holding up to one block's worth of values inline, so calling it with a large
 `T` on a small stack can use significant stack space.
 

@@ -144,7 +144,7 @@ impl<T> BlockNode<T> {
     }
 
     #[inline]
-    fn copy_to_bulk(&self, start: usize, end: usize) -> SmallVec<[T; BLOCK_SIZE]> {
+    fn copy_to_bulk(&self, start: usize, end: usize) -> SmallVec<T, BLOCK_SIZE> {
         let len = end - start;
         let start = start & BLOCK_MASK;
         (start..start + len).map(|id| self.get(id)).collect()
@@ -529,7 +529,7 @@ impl<T> Queue<T> {
     /// calling this with a large `T` on a small stack can use
     /// `size_of::<T>() * BLOCK_SIZE` bytes of stack.
     #[inline]
-    pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+    pub fn bulk_pop(&self) -> SmallVec<T, BLOCK_SIZE> {
         self.bulk_pop_inner::<true>()
     }
 
@@ -539,12 +539,12 @@ impl<T> Queue<T> {
     /// usually takes a small batch, and delaying there makes the thief wait
     /// before it can run the stolen task.
     #[inline]
-    pub(super) fn bulk_pop_no_delay(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+    pub(super) fn bulk_pop_no_delay(&self) -> SmallVec<T, BLOCK_SIZE> {
         self.bulk_pop_inner::<false>()
     }
 
     #[inline]
-    fn bulk_pop_inner<const DELAY: bool>(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+    fn bulk_pop_inner<const DELAY: bool>(&self) -> SmallVec<T, BLOCK_SIZE> {
         let mut head = self.head.ptr.load(Ordering::Acquire);
         let mut tail_snapshot = 0usize;
 
@@ -740,7 +740,7 @@ impl<T> Queue<T> {
 impl<T> Drop for Queue<T> {
     fn drop(&mut self) {
         // Drain one item at a time. bulk_pop() returns
-        // SmallVec<[T; BLOCK_SIZE]>, which reserves BLOCK_SIZE payloads
+        // SmallVec<T, BLOCK_SIZE>, which reserves BLOCK_SIZE payloads
         // INLINE on the dropping stack - for a large T that alone can
         // overflow a small coroutine stack. pop() moves one T at a time.
         while self.pop().is_some() {}

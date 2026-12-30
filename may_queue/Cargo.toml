@@ -13,7 +13,7 @@ categories = ["concurrency"]
 build = "build.rs"
 
 [dependencies]
-smallvec = "1"
+smallvec = "2"
 crossbeam-utils = "0.8"
 
 [dev-dependencies]

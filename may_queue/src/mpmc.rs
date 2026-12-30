@@ -190,9 +190,9 @@ impl<T> BlockNode<T> {
     }
 
     #[inline]
-    fn copy_to_bulk(&self, start: usize, len: usize) -> SmallVec<[T; BLOCK_SIZE]> {
+    fn copy_to_bulk(&self, start: usize, len: usize) -> SmallVec<T, BLOCK_SIZE> {
         let start = start & BLOCK_MASK;
-        let mut out = SmallVec::<[T; BLOCK_SIZE]>::with_capacity(len);
+        let mut out = SmallVec::<T, BLOCK_SIZE>::with_capacity(len);
         unsafe {
             // Fill in reverse order to preserve FIFO order while reading the
             // most recently claimed slots first (measured faster than forward
@@ -535,7 +535,7 @@ impl<T> Queue<T> {
     /// If a claimed slot has not been published yet, this may spin until the
     /// producer(s) that reserved the current block's slots publish them.
     #[inline]
-    pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+    pub fn bulk_pop(&self) -> SmallVec<T, BLOCK_SIZE> {
         let backoff = Backoff::new();
         let mut head = self.head.index.load(Ordering::Acquire);
 
@@ -687,7 +687,7 @@ impl<T> Queue<T> {
 impl<T> Drop for Queue<T> {
     fn drop(&mut self) {
         // Drain one item at a time. bulk_pop() returns
-        // SmallVec<[T; BLOCK_SIZE]>, which reserves BLOCK_SIZE payloads
+        // SmallVec<T, BLOCK_SIZE>, which reserves BLOCK_SIZE payloads
         // inline on the dropping stack - for a large T that alone can
         // overflow a small coroutine stack. pop() moves one T at a time.
         while self.pop().is_some() {}

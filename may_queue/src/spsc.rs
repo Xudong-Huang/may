@@ -120,7 +120,7 @@ impl<T> BlockNode<T> {
     }
 
     #[inline]
-    fn copy_to_bulk(&self, start: usize, len: usize) -> SmallVec<[T; BLOCK_SIZE]> {
+    fn copy_to_bulk(&self, start: usize, len: usize) -> SmallVec<T, BLOCK_SIZE> {
         let start = start & BLOCK_MASK;
         (start..start + len).map(|id| self.get(id)).collect()
     }
@@ -387,7 +387,8 @@ impl<T> Queue<T> {
     /// calling this with a large `T` on a small stack can use
     /// `size_of::<T>() * BLOCK_SIZE` bytes of stack. Use [`Self::pop`] one
     /// item at a time when stack space is tight.
-    pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+    #[inline]
+    pub fn bulk_pop(&self) -> SmallVec<T, BLOCK_SIZE> {
         let index = unsafe { self.head.index.unsync_load() };
         let head_ptr = self.head.block.load(Ordering::Acquire);
         if !head_ptr.is_null() {
@@ -433,7 +434,7 @@ impl<T> Queue<T> {
         index: usize,
         head_ptr: *mut BlockNode<T>,
         len: usize,
-    ) -> SmallVec<[T; BLOCK_SIZE]> {
+    ) -> SmallVec<T, BLOCK_SIZE> {
         let head = unsafe { &*head_ptr };
         crate::delay_small_bulk_batch(len, BLOCK_SIZE, &self.head.delay, || {
             head.published() > (index & BLOCK_MASK) + len
@@ -587,7 +588,7 @@ impl<T> Receiver<T> {
     /// `T`.
     ///
     /// Panics if called while a [`Self::peek_with`] closure is running.
-    pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+    pub fn bulk_pop(&self) -> SmallVec<T, BLOCK_SIZE> {
         assert!(
             !self.peeking.get(),
             "bulk_pop cannot run while peek_with is active"
@@ -638,7 +639,7 @@ impl<T> Default for Queue<T> {
 impl<T> Drop for Queue<T> {
     fn drop(&mut self) {
         // Drain one item at a time. bulk_pop() returns
-        // SmallVec<[T; BLOCK_SIZE]>, which reserves BLOCK_SIZE payloads
+        // SmallVec<T, BLOCK_SIZE>, which reserves BLOCK_SIZE payloads
         // INLINE on the dropping stack - for a large T that alone can
         // overflow a small coroutine stack. pop() moves one T at a time.
         while self.pop().is_some() {}

@@ -170,7 +170,7 @@ impl<T> BlockNode<T> {
     }
 
     #[inline]
-    fn copy_to_bulk(&self, start: usize, len: usize) -> SmallVec<[T; BLOCK_SIZE]> {
+    fn copy_to_bulk(&self, start: usize, len: usize) -> SmallVec<T, BLOCK_SIZE> {
         let start = start & BLOCK_MASK;
         SmallVec::from_iter((start..start + len).map(|i| self.get(i)))
     }
@@ -457,7 +457,7 @@ impl<T> Queue<T> {
         Some(data)
     }
 
-    /// fast pop from the queue, if it's empty return None, or else return `SmallVec<[T; BLOCK_SIZE]>`
+    /// fast pop from the queue, if it's empty return None, or else return `SmallVec<T, BLOCK_SIZE>`
     /// don't check the push index, but only the ready flag
     ///
     /// # Safety
@@ -469,7 +469,7 @@ impl<T> Queue<T> {
         &self,
         index: usize,
         head_ptr: *mut BlockNode<T>,
-    ) -> SmallVec<[T; BLOCK_SIZE]> {
+    ) -> SmallVec<T, BLOCK_SIZE> {
         let head = unsafe { &*head_ptr };
         // only pop within a block
         let start = index & BLOCK_MASK;
@@ -506,7 +506,7 @@ impl<T> Queue<T> {
         value
     }
 
-    /// pop from the queue, if it's empty return None, or else return `SmallVec<[T; BLOCK_SIZE]>`
+    /// pop from the queue, if it's empty return None, or else return `SmallVec<T, BLOCK_SIZE>`
     ///
     /// The returned `SmallVec` stores up to `BLOCK_SIZE` values inline, so
     /// calling this with a large `T` on a small stack can use
@@ -524,11 +524,13 @@ impl<T> Queue<T> {
     /// Only one thread may consume items from the queue at a time (this
     /// includes `pop` and `bulk_pop`). The head position is updated with
     /// unsynchronized loads and stores.
-    pub unsafe fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+    #[inline]
+    pub unsafe fn bulk_pop(&self) -> SmallVec<T, BLOCK_SIZE> {
         unsafe { self.bulk_pop_inner() }
     }
 
-    unsafe fn bulk_pop_inner(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+    #[inline]
+    unsafe fn bulk_pop_inner(&self) -> SmallVec<T, BLOCK_SIZE> {
         let pop_index = unsafe { self.head.index.unsync_load() };
         let mut head_ptr = self.head.block.load(Ordering::Acquire);
         if head_ptr.is_null() {
@@ -651,7 +653,7 @@ impl<T> Queue<T> {
 impl<T> Drop for Queue<T> {
     fn drop(&mut self) {
         // Drain one item at a time. bulk_pop() returns
-        // SmallVec<[T; BLOCK_SIZE]>, which reserves BLOCK_SIZE payloads
+        // SmallVec<T, BLOCK_SIZE>, which reserves BLOCK_SIZE payloads
         // inline on the dropping stack - for a large T that alone can
         // overflow a small coroutine stack. pop() moves one T at a time.
         while unsafe { self.pop() }.is_some() {}

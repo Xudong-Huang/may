@@ -151,7 +151,7 @@ impl<T> Receiver<T> {
     /// producer(s) that reserved the current block's slots publish them.
     ///
     /// Panics if called while a [`Self::peek_with`] closure is running.
-    pub fn bulk_pop(&self) -> SmallVec<[T; BLOCK_SIZE]> {
+    pub fn bulk_pop(&self) -> SmallVec<T, BLOCK_SIZE> {
         assert!(
             !self.peeking.get(),
             "bulk_pop cannot run while peek_with is active"

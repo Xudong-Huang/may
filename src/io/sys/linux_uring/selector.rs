@@ -111,7 +111,7 @@ impl SingleSelector {
 /// Shared by the scheduler across worker threads; the ring's owner-only CQ
 /// consumption and SQ mutex are the only mutable parts.
 pub(crate) struct Selector {
-    vec: SmallVec<[SingleSelector; 128]>,
+    vec: SmallVec<SingleSelector, 128>,
 }
 
 const _: fn() = || {

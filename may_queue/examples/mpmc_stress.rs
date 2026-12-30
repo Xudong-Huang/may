@@ -118,7 +118,7 @@ impl<T> Backend<T> {
     }
 
     #[inline]
-    fn bulk_pop(&self) -> SmallVec<[T; BULK_BATCH]> {
+    fn bulk_pop(&self) -> SmallVec<T, BULK_BATCH> {
         match self {
             Backend::May(q) => q.bulk_pop(),
             Backend::SegQueue(q) => {

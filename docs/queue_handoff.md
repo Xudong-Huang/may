@@ -694,7 +694,7 @@ than origin on single/1p1c, roughly tied on bulk, and ~26% slower on 1p2c
 `BLOCK_SHIFT` experiments (measured on Windows; source restored; keep 5):
 - shift 6: single 10.8 ns, 1p1c 13.15 ms, 1p2c 28.2 ms, bulk 6.27 ms
 - shift 7: single 10.7 ns, 1p1c 13.09 ms, 1p2c 26.6 ms, bulk 4.20 ms
-Tradeoffs: `BLOCK_SIZE` is public, `bulk_pop` returns `SmallVec<[T; BLOCK_SIZE]>`
+Tradeoffs: `BLOCK_SIZE` is public, `bulk_pop` returns `SmallVec<T, BLOCK_SIZE>`
 on stack, larger blocks waste memory for small queues/large T. The user kept 5
 at the time; the 2026-12-21 spmc update later settled on `BLOCK_SHIFT = 6`
 (current on master).
