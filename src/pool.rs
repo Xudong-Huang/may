@@ -15,7 +15,7 @@ pub struct CoroutinePool {
 
 impl CoroutinePool {
     fn create_dummy_coroutine() -> CoroutineImpl {
-        CoroutineImpl::new(Gn::new_opt(config().get_stack_size(), move || {
+        CoroutineImpl::new(Gn::new_coroutine(config().get_stack_size(), move || {
             unreachable!("dummy coroutine should never be called");
         }))
     }

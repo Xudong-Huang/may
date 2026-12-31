@@ -14,7 +14,7 @@ use crate::local::CoroutineLocal;
 use crate::park::Park;
 use crate::scheduler::get_scheduler;
 use crate::sync::AtomicOption;
-use generator::{Generator, Gn};
+use generator::{Gn, StaticGenerator};
 
 ////////////////////////////////////////////////////////////////////////////////
 // Coroutine framework types
@@ -112,15 +112,15 @@ impl EventSource for Done {
     }
 }
 
-/// coroutines are static generator
-/// the para type is EventResult, the result type is EventSubscriber
+/// Coroutines are `StaticGenerator`s: the para type is EventResult and the
+/// result type is EventSubscriber.
 ///
 /// This is a wrapper rather than a plain alias so that dropping a suspended
 /// coroutine can mark the generator's forced unwind as a cancel window; see
 /// the `Drop` impl. It must stay a single pointer-sized field: the scheduler
 /// and the sync primitives store it in `AtomicOption` and rely on that slot
 /// taking the lock-free inline path.
-pub struct CoroutineImpl(ManuallyDrop<Generator<'static, EventResult, EventSubscriber>>);
+pub struct CoroutineImpl(ManuallyDrop<StaticGenerator<EventResult, EventSubscriber>>);
 
 // The generator is a single pointer, and the wrapper must not add a field:
 // `AtomicOption<CoroutineImpl>` must keep its lock-free inline path.
@@ -128,13 +128,13 @@ const _: () = assert!(std::mem::size_of::<CoroutineImpl>() == std::mem::size_of:
 
 impl CoroutineImpl {
     #[inline]
-    pub(crate) fn new(gen: Generator<'static, EventResult, EventSubscriber>) -> Self {
+    pub(crate) fn new(gen: StaticGenerator<EventResult, EventSubscriber>) -> Self {
         CoroutineImpl(ManuallyDrop::new(gen))
     }
 }
 
 impl Deref for CoroutineImpl {
-    type Target = Generator<'static, EventResult, EventSubscriber>;
+    type Target = StaticGenerator<EventResult, EventSubscriber>;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -171,7 +171,8 @@ impl Drop for CoroutineImpl {
         };
         // SAFETY: the inner generator is dropped exactly once, here. The
         // wrapper never hands ownership out: `Deref` only exposes references,
-        // so the by-value `Generator::into_raw` cannot be reached through it.
+        // so the by-value `StaticGenerator::into_raw` cannot be reached
+        // through it.
         unsafe { ManuallyDrop::drop(&mut self.0) };
     }
 }
@@ -406,14 +407,17 @@ impl Builder {
             co.init_code(closure);
             co
         } else {
-            CoroutineImpl::new(Gn::new_opt(stack_size, closure))
+            CoroutineImpl::new(Gn::new_coroutine(stack_size, closure))
         };
 
         let handle = Coroutine::new(name, stack_size);
         // create the local storage
         let local = CoroutineLocal::new(handle.clone(), join.clone());
         // attache the local storage to the coroutine
-        co.set_local_data(Box::into_raw(local) as *mut u8);
+        // SAFETY: the pointer comes from `Box::into_raw` and is reclaimed
+        // exactly once in `Done::drop_coroutine`; it stays valid while the
+        // coroutine is alive.
+        unsafe { co.set_local_data(Box::into_raw(local) as *mut u8) };
 
         Ok((co, JoinHandle::new(handle, join, packet)))
     }
@@ -602,9 +606,10 @@ pub fn current() -> Coroutine {
 /// if current context is coroutine
 #[inline]
 pub fn is_coroutine() -> bool {
-    // we never call this function in a pure generator context
-    // so we can sure that this function is called
-    // either in a thread context or in a coroutine context
+    // A may coroutine always has its `CoroutineLocal` attached. `get_local_data`
+    // finds the coroutine context through the generator's flag, so this stays
+    // O(1) for a running coroutine while returning false for a user-created
+    // `Gn::new_coroutine` generator without may local data.
     get_co_local_data().is_some()
 }
 

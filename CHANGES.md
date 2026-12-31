@@ -5,6 +5,17 @@ All notable changes to `may` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- update `generator` to git rev `6ad5305` (after 0.8.17): coroutines are `StaticGenerator`s created with `Gn::new_coroutine`, and local data is coroutine-only with `set_local_data` now `unsafe` on `StaticGenerator`
+- use the generator's flag-based coroutine lookup in `is_coroutine()`, which stays O(1) for a running may coroutine and requires may's local data to be attached, so a user-created `Gn::new_coroutine` generator without local data is not treated as a may coroutine
+
+### Fixed
+
+- fix `coroutine_local!` trusting the local data pointer of any generator (#135): only contexts created with `Gn::new_coroutine` are treated as coroutines, and safe code can no longer set generator local data
+
 ## [0.3.54] - 2026-12-25
 
 This release adds Windows Unix domain sockets and regular-file `CoIo` support, drops `cfg-if` and `num_cpus` in favor of `std` APIs (setting MSRV to Rust 1.95), enables `#![deny(missing_docs)]`, and fixes several I/O, timer, and synchronization races.
