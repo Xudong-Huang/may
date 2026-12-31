@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- update `smallvec` to 2.0.0 (migrating to the `SmallVec<T, N>` form) and raise `rust-version` to 1.100
 - update `generator` to git rev `6ad5305` (after 0.8.17): coroutines are `StaticGenerator`s created with `Gn::new_coroutine`, and local data is coroutine-only with `set_local_data` now `unsafe` on `StaticGenerator`
 - use the generator's flag-based coroutine lookup in `is_coroutine()`, which stays O(1) for a running may coroutine and requires may's local data to be attached, so a user-created `Gn::new_coroutine` generator without local data is not treated as a may coroutine
 
